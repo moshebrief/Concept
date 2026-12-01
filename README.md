@@ -3,7 +3,7 @@
 Chat with anyone, and turn any message into a task.
 
 - WhatsApp-style chats, groups, voice notes, replies, reactions, forwarding, @mentions
-- End-to-end encrypted messages (keys stay on each device)
+- Encrypted messages (encrypted on the device before upload)
 - Swipe left on a message to make a task · tasks with stages, subtasks, photos, voice memos
 - Status updates (text, photo, video up to 5 minutes) shared between mutual contacts
 - Calls (open in a call tab for now) and a phone keypad
@@ -37,6 +37,6 @@ If `config.js` still has the placeholders, the app opens in preview mode with ex
 ## Security notes
 
 - Never put the Supabase **Secret / service_role** key in this repo.
-- Messages and chat voice notes are encrypted on the device before upload; the server only stores ciphertext.
+- Messages and chat voice notes are encrypted on the device before upload; the server stores only the encrypted data, and a message is removed once everyone in the chat has saved it (or after 30 days).
 - Who can see what is enforced by database rules in `schema.sql` (chat members only, task visibility, statuses only between mutual contacts).
 - Photos and videos go to a public storage bucket under random file names.
