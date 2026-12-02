@@ -1073,21 +1073,33 @@ async function savePhone(v){ v=v.trim(); if (v && !/^[+\d][\d\s().-]{5,}$/.test(
 const ACCENTS=[["Blue","#0A6CFF"],["Purple","#7B4DFF"],["Green","#12A150"],["Pink","#E0457B"],["Orange","#F07A12"],["Teal","#0E8F9C"],["Graphite","#4A4A52"]];
 function applyPrefs(){
   const r=document.documentElement; const p=S.prefs;
+  // a theme of the person's own (My theme, look.js) is on: it sets Light/Dark and the colors itself
+  if (window.Look && Look.active()) { Look.reapply(); return; }
   if (p.theme==="light"||p.theme==="dark") r.setAttribute("data-theme", p.theme); else r.removeAttribute("data-theme");
   if (p.accent) { r.style.setProperty("--cobalt", `color-mix(in srgb, ${p.accent} 86%, var(--ink))`); r.style.setProperty("--cobalt-soft", `color-mix(in srgb, ${p.accent} 15%, var(--surface))`); r.style.setProperty("--knot", `color-mix(in srgb, ${p.accent} 86%, var(--ink))`); r.style.setProperty("--knot-soft", `color-mix(in srgb, ${p.accent} 15%, var(--surface))`); }
   else ["--cobalt","--cobalt-soft","--knot","--knot-soft"].forEach(k=>r.style.removeProperty(k));
   try { applyBars(); } catch {}
 }
+// Settings → Appearance → My theme (look.js): opens the theme studio. A "New" tag shows until it has been opened once.
+function myThemeRow(){
+  const seen=ls.get("look.seen", false), name=Look.name();
+  return h("button",{class:"srow pick", onclick:()=>{ ls.set("look.seen", true); Look.open(); }},
+    h("span",{class:"sic", style:"background:linear-gradient(135deg,#7c3aed,#db2777 55%,#f59e0b)", html:Look.icon.replace("<svg ", '<svg class="i" ')}),
+    h("span",{class:"stx"}, h("b",{}, "My theme", seen? "" : h("span",{class:"newtag"}, "New")), h("span",{}, "Colors, fonts, shapes and backgrounds")),
+    name? h("span",{class:"sval"}, name) : "", svg(IC.arrow));
+}
 // Phone status bar and gesture bar: light icons on a dark app, dark icons on a light app — following the
 // app's own Light/Dark setting rather than only the phone's.
-function appIsDark(){ const t=S.prefs && S.prefs.theme; return t==="dark" || (t!=="light" && matchMedia("(prefers-color-scheme: dark)").matches); }
+function appIsDark(){ if (window.Look && Look.active()) return Look.isDark(); const t=S.prefs && S.prefs.theme; return t==="dark" || (t!=="light" && matchMedia("(prefers-color-scheme: dark)").matches); }
 function applyBars(){ const sb=NP("SystemBars"); if (!sb || !sb.setStyle) return; Promise.resolve(sb.setStyle({style: appIsDark()? "DARK" : "LIGHT"})).catch(()=>{}); }
 function setPref(k,v){ S.prefs={...S.prefs,[k]:v}; ls.set("prefs",S.prefs); applyPrefs(); render(); }
 const profBtn = () => S.me? h("button",{class:"profbtn", title:"Profile and settings", "aria-label":"Profile and settings", onclick:()=>openSettings()}, avatar(S.me)) : "";
 function openSettings(){ S.view="settings"; S.openTask=null; S.newFlow=null; ls.set("view","settings"); render(); }
 const toprow = (title, ...extras) => h("div",{class:"toprow"}, h("h1",{class:"h1"},title), h("span",{class:"grow"}), ...extras, profBtn());
 async function loadPins(){
-  if (DB) { store.sub("data/users/"+S.me, rows=>{ const d=rows.find(r=>r.id==="prefs")||{}; S.pins=d.pins||[]; S.blocked=d.blocked||[]; MY_STAGES=d.stages||null; PREFS_LOADED=true; applyStages(); S.nt={tone:d.tone||"note", groupTone:d.groupTone||"chime", tones:d.tones||{}, mute:d.mute||{}, cleared:d.cleared||{}, unr:d.unr||[], arch:d.arch||[], tl:d.tl||[]}; scheduleRender(); }); }
+  // My theme (look.js): this person's own look, from this device at once and from their settings record
+  if (window.Look) Look.bind(S.me, !!DB, {applyPrefs, applyBars, queueEdges, render:()=>scheduleRender(), save:(path,data)=>store.set(path,data)});
+  if (DB) { store.sub("data/users/"+S.me, rows=>{ if (window.Look) Look.fromCloud(rows.find(r=>r.id==="look")); const d=rows.find(r=>r.id==="prefs")||{}; S.pins=d.pins||[]; S.blocked=d.blocked||[]; MY_STAGES=d.stages||null; PREFS_LOADED=true; applyStages(); S.nt={tone:d.tone||"note", groupTone:d.groupTone||"chime", tones:d.tones||{}, mute:d.mute||{}, cleared:d.cleared||{}, unr:d.unr||[], arch:d.arch||[], tl:d.tl||[]}; scheduleRender(); }); }
   else { S.pins = ls.get("pins", ["launch"]); S.blocked=ls.get("blocked", []); MY_STAGES=ls.get("stages", null); applyStages(); }
 }
 async function togglePin(cid){
@@ -1206,8 +1218,9 @@ function renderSettings(){
   fingerprint().then(f=>{ if (!f || f===SET_CACHE.fp) return; SET_CACHE.fp=f; const el=$("#fp"); if (el) el.textContent=f; }).catch(()=>{});
   appUsage().then(b=>{ const t=b? fmtSize(b) : ""; if (!t || t===SET_CACHE.store) return; SET_CACHE.store=t; const el=$("#s-store"); if (el) el.textContent=t; }).catch(()=>{});
   w.append(...group("Appearance",
-    row(ICF.moon, "Theme", h("div",{class:"segmini", role:"group", "aria-label":"Theme"}, [["system","Auto"],["light","Light"],["dark","Dark"]].map(([v,l])=>h("button",{"aria-pressed":String((p.theme||"system")===v), onclick:()=>setPref("theme",v)}, l)))),
-    row(ICF.drop, "Accent color", h("div",{class:"swatches"}, ACCENTS.map(([n,c])=>h("button",{class:"sw"+((p.accent||"#0A6CFF")===c?" on":""), style:`--sw:${c}`, title:n, "aria-label":n+" accent", onclick:()=>setPref("accent", c==="#0A6CFF"? "" : c)}))))));
+    ...(window.Look? [myThemeRow()] : []),
+    row(ICF.moon, "Theme", h("div",{class:"segmini", role:"group", "aria-label":"Theme"}, [["system","Auto"],["light","Light"],["dark","Dark"]].map(([v,l])=>h("button",{"aria-pressed":String((p.theme||"system")===v), onclick:()=>setPref("theme",v)}, l))), window.Look && Look.active()? "My theme decides this while it's on" : ""),
+    row(ICF.drop, "Accent color", h("div",{class:"swatches"}, ACCENTS.map(([n,c])=>h("button",{class:"sw"+((p.accent||"#0A6CFF")===c?" on":""), style:`--sw:${c}`, title:n, "aria-label":n+" accent", onclick:()=>setPref("accent", c==="#0A6CFF"? "" : c)}))), window.Look && Look.active()? "My theme decides this while it's on" : "")));
   w.append(...group("Chats",
     row(ICF.image, "Chat wallpaper", h("button",{class:"iconbtn", title:"Change wallpaper", "aria-label":"Change wallpaper", onclick:openWallpaper}, svg(IC.arrow)), wpMode()==="photo"? "Your photo" : wpMode()==="plain"? "Plain" : "Tools"),
     h("button",{class:"srow pick", onclick:openBackup}, h("span",{class:"sic"}, svg(ICF.lock)), h("span",{class:"stx"}, h("b",{},"Chat backup"), h("span",{}, NATIVE? (PLAT==="android"? "With your Google backup" : "With your iCloud Backup") : "Save your chats to a file")), h("span",{class:"sval"}, (S.prefs.backup||{}).last? fmtShort(S.prefs.backup.last) : "Never"), svg(IC.arrow)),
@@ -3888,6 +3901,8 @@ async function nativeInit(){
 function androidBack(){
   // 0) a voice note being recorded: Back cancels it (the microphone is turned off right away)
   if (REC || S.rec) { stopRec(true); return true; }
+  // the theme studio (My theme) closes first
+  if (window.Look && Look.isOpen()) { Look.close(); return true; }
   // 1) whatever is on top (a sheet, menu, photo viewer, call screen or settings page) closes the way its own button would
   const layers=[...document.querySelectorAll("body > .overlay, body > .scrim")].filter(el=>getComputedStyle(el).display!=="none");
   const top=layers[layers.length-1];

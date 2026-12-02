@@ -3202,3 +3202,6 @@ html body .overlay.tour.out{opacity:0}
 @media (max-height:700px){.tart{height:38vh;margin-bottom:16px}.ttitle{font-size:24px}.tsub{font-size:15px}}
 .tnext{display:flex!important;align-items:center;justify-content:center;text-align:center}
 .ta-hold{gap:7px}.tmenu div{padding:8px 13px}
+
+/* Settings → Appearance → My theme (look.js): the "New" tag until it has been opened once */
+.newtag{display:inline-block;margin-left:8px;padding:1px 7px;border-radius:999px;background:linear-gradient(100deg,#7c3aed,#db2777);color:#fff;font:700 10.5px/16px var(--f-body);letter-spacing:.04em;text-transform:uppercase;vertical-align:2px}

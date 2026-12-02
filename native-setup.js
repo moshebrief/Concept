@@ -39,7 +39,7 @@ function web() {
   const out = path.join(ROOT, "www");
   fs.rmSync(out, { recursive: true, force: true });
   fs.mkdirSync(out, { recursive: true });
-  const files = ["index.html", "styles.css", "tones.js", "app.js", "config.js", "supabase.js", "591.supabase.js",
+  const files = ["index.html", "styles.css", "tones.js", "look.js", "app.js", "config.js", "supabase.js", "591.supabase.js",
                  "manifest.json", "icon.svg", "icon-192.png", "icon-512.png", "privacy.html", "terms.html"];
   for (const f of files) {
     const src = path.join(ROOT, f);
