@@ -2570,7 +2570,13 @@ function updateTypingUI(){
   document.querySelectorAll(".pvt[data-cid]").forEach(el=>{ const t=typText(el.dataset.cid); if (el.dataset.orig===undefined) el.dataset.orig=el.textContent; el.classList.toggle("typing", !!t); el.textContent = t? t.txt : el.dataset.orig; });
   const sub=$("#thead-sub"); if (sub) { const t=typText(S.active); if (sub.dataset.orig===undefined) sub.dataset.orig=sub.textContent; sub.classList.toggle("typing", !!t); sub.textContent = t? t.txt : sub.dataset.orig; }
   const row=$("#typingrow"); if (row) { const t=typText(S.active); const st=$("#stream"); const atB=st && st.scrollHeight-st.scrollTop-st.clientHeight<90;
-    row.hidden=!t; if (t) { const c=S.channels.find(x=>x.id===S.active)||{}; const ids=Object.keys(RT.typing[S.active]||{}); row.querySelector(".tyname").textContent = c.kind==="dm"? "" : nameOf(ids[0]).replace(/^Example:\s*/,"").split(" ")[0]; row.classList.toggle("rec", t.rec); if (atB && st) st.scrollTop=st.scrollHeight; } }
+    clearTimeout(row._tyOut);
+    if (t) { const c=S.channels.find(x=>x.id===S.active)||{}; const ids=Object.keys(RT.typing[S.active]||{}); const grp=c.kind!=="dm";
+      if (row.hidden) row.classList.remove("still"); row.hidden=false; row.classList.remove("out"); row.classList.toggle("ingrp", grp);
+      row.querySelector(".tyname").textContent = !grp? "" : nameOf(ids[0]).replace(/^Example:\s*/,"").split(" ")[0];
+      const av=row.querySelector(".tyav"); if (av && grp && av.dataset.u!==ids[0]) { av.dataset.u=ids[0]; av.replaceChildren(avatar(ids[0], "mavi")); }
+      row.setAttribute("aria-label", t.txt); row.classList.toggle("rec", t.rec); if (atB && st) st.scrollTop=st.scrollHeight; }
+    else if (!row.hidden) { row.classList.add("out"); row._tyOut=setTimeout(()=>{ row.hidden=true; row.classList.remove("out"); }, ms(200)); } }
 }
 function demoTyping(cid, kind="typing"){ const c=S.channels.find(x=>x.id===cid); if (!c) return; const peer=(c.members||[]).find(u=>u!==S.me); if (!peer) return; (RT.typing[cid]||(RT.typing[cid]={}))[peer]={k:kind, at:Date.now(), demo:true}; updateTypingUI(); }
 
@@ -2901,7 +2907,7 @@ function renderMedia(m, p){
     return h("button",{class:"fcard", onclick:e=>{ e.stopPropagation(); if (!m.pending) openFile(it); }}, h("span",{class:"fic"}, ext||svg(ICF.doc)), h("span",{class:"fnm"}, h("b",{}, it.name||"Document"), h("span",{}, (it.size? fmtSize(it.size):"")+(m.pending? " · sending "+(m.prog||"") : ""))), m.pending? h("span",{class:"spin dark"}) : svg(IC.arrow)); }
   const shownItems=items.slice(0,4);
   shownItems.forEach((it,i)=>{
-    const ar = items.length===1 && it.w && it.h? `aspect-ratio:${Math.max(.56,Math.min(1.8,it.w/it.h))}` : "";
+    const ar = items.length===1 && it.w && it.h? (r=>`aspect-ratio:${r};--ar:${r}`)(+Math.max(.56,Math.min(1.8,it.w/it.h)).toFixed(3)) : "";
     const cell=h("div",{class:"mcell"+(it.t==="video"?" vid":""), style:ar, "data-mk":m.id+":"+i, onclick:e=>{ e.stopPropagation(); if (S.selecting || m.pending) return; openViewer(items, i, plain(m)||"", {m}); }});
     const cached = it.local || (it.path && MEDIA_CACHE[it.path]);
     if (it.t==="video") { cell.append(it.thumb? h("img",{src:it.thumb, alt:""}) : it.local? h("video",{src:it.local, muted:true, playsinline:true, preload:"metadata"}) : h("span"), h("span",{class:"playo"}, svg(IC.play)), it.dur? h("span",{class:"vdurb"}, fmtDur(it.dur)) : ""); }
@@ -4246,16 +4252,19 @@ function buildSpine(c){
   if (E2E.ready) spine.append(h("div",{class:"e2enote"}, svg(ICF.lock), "Messages are encrypted"));
   const all=msgsFor(c.id); const from=Math.max(0, all.length-S.msgLimit);
   if (from>0) spine.append(h("button",{class:"loadmore", onclick:e=>{ e.stopPropagation(); const st=$("#stream"); const h0=st.scrollHeight; S.msgLimit+=150; patchThread($(".chatmain")); st.scrollTop=st.scrollHeight-h0; }}, "Load earlier messages"));
-  let lastDay=null, lastBy=null, lastAt=0; SPINE_BUILD++;
+  let lastDay=null, lastBy=null, lastAt=0, prevEl=null; SPINE_BUILD++;
   for (let i=from; i<all.length; i++) { const m=all[i];
     const dk=dayKey(m.at); if (dk!==lastDay){ spine.append(h("div",{class:"day"}, fmtDay(m.at))); lastDay=dk; lastBy=null; }
     const ud=unreadDivider(all, i, c); if (ud) { spine.append(ud); lastBy=null; }
     const cont = lastBy===m.by && m.at-lastAt<5*60000 && !m.taskId; lastBy=m.by; lastAt=m.at;
     const el=renderMsg(m, cont, c);
+    if (cont && prevEl) prevEl.classList.add("more");   // the one before is joined to this one: no tail, flat corner (iMessage grouping)
+    prevEl=el;
     if (sameChat && !SEEN_MSG.has(m.id) && (m.at||0)>=(CHAT_OPENED[c.id]||0)) el.classList.add("fresh");
     SEEN_MSG.add(m.id); spine.append(el);
   }
-  spine.append(h("div",{class:"msg typingrow", id:"typingrow", hidden:true}, h("div",{class:"who tyname"}), h("div",{class:"brow"}, h("div",{class:"strip tybub"}, h("span",{class:"dots"}, h("i"), h("i"), h("i")), h("span",{class:"tymic"}, svg(IC.mic))))));
+  const ty=typText(c.id);   // already showing before this redraw: stay put, no replayed animation
+  spine.append(h("div",{class:"msg typingrow"+(c.kind!=="dm"?" ingrp":"")+(ty?" still":""), id:"typingrow", hidden:!ty, "aria-live":"polite"}, h("div",{class:"who tyname"}), h("div",{class:"brow"}, h("span",{class:"tyav", "aria-hidden":"true"}), h("div",{class:"strip tybub", "aria-hidden":"true"}, h("span",{class:"dots"}, h("i"), h("i"), h("i")), h("span",{class:"tymic"}, svg(IC.mic))))));
   return spine;
 }
 function renderMsg(m, cont, chan){
@@ -4263,7 +4272,8 @@ function renderMsg(m, cont, chan){
   const ch=chan||S.channels.find(c=>c.id===S.active)||{}; const sel=S.selecting && S.sel.includes(m.id); const rich=m.kind==="media"||m.kind==="contact"||m.kind==="location"; const pl=rich? plainP(m) : null;
   const el = h("div",{style:mine?null:`--tint:${(S.people[m.by]&&S.people[m.by].color)||colorFor(m.by)}`, class:`msg${mine?" mine":""}${cont?" cont":""}${task?" knotted":""}${m.pending?" pending":""}${rich?" rich k-"+m.kind:""}${S.justTied===m.id?" justtied":""}${S.selecting?" selmode":""}${sel?" selected":""}`, id:"msg-"+m.id, onclick:e=>{ if (S.selecting && !m.deleted){ e.stopPropagation(); toggleSel(m.id); } }});
   if (S.selecting) el.append(h("span",{class:"selck"}, sel? svg(ICF.check):""));
-  if (!mine && ch.kind!=="dm") { el.classList.add("ingrp"); if (!cont) el.append(h("button",{class:"mav", tabindex:"-1", "aria-label":"Message "+nameOf(m.by).replace(/^Example:\s*/,""), onclick:e=>{ e.stopPropagation(); if (!S.selecting && m.by!==S.me) ensureDM(m.by).then(cid=>{ if (cid) selectChannel(cid); }); }}, avatar(m.by, "mavi"))); }
+  let mav=null;
+  if (!mine && ch.kind!=="dm") { el.classList.add("ingrp"); mav=(h("button",{class:"mav", tabindex:"-1", "aria-label":"Message "+nameOf(m.by).replace(/^Example:\s*/,""), onclick:e=>{ e.stopPropagation(); if (!S.selecting && m.by!==S.me) ensureDM(m.by).then(cid=>{ if (cid) selectChannel(cid); }); }}, avatar(m.by, "mavi"))); }
   if (!cont && !mine && ch.kind!=="dm") el.append(h("div",{class:"who"}, nameOf(m.by).replace(/^Example:\s*/,"")));
   const strip = h("div",{class:"strip", tabindex:"0", "aria-label":"Message. Hold for options, swipe right to reply, swipe left to make a task", onkeydown:e=>{ if (e.key==="Enter"){ e.preventDefault(); holdMenu(m, e.currentTarget); } }});
   if (m.fwd) strip.append(h("div",{class:"fwdlabel"}, svg(m.fwd>=5? ICF.fwd2 : ICF.fwd), m.fwd>=5? "Forwarded many times" : "Forwarded"));
@@ -4275,12 +4285,16 @@ function renderMsg(m, cont, chan){
     strip.classList.add("rstrip");
     if (pl===null) strip.append(h("span",{class:"tx locked"},"🔒 …")); else if (pl===false) strip.append(h("span",{class:"tx locked"}, LOCKED));
     else if (m.kind==="media") strip.append(renderMedia(m, pl)); else if (m.kind==="contact") strip.append(renderContactCard(pl)); else strip.append(renderLocation(pl));
-    const cap=plain(m); if (cap) strip.append(h("span",{class:"tx mcap"}, richText(cap)));
+    const cap=plain(m);
+    // photos and videos stand on their own, like iMessage: no bubble around them, the caption in its own bubble underneath
+    const pics = m.kind==="media" && pl && pl.items && pl.items.length && pl.items[0].t!=="file";
+    if (pics) { el.classList.add("pics"); if (cap) strip.append(h("div",{class:"mcapb"}, h("span",{class:"tx mcap"}, richText(cap)))); }
+    else if (cap) strip.append(h("span",{class:"tx mcap"}, richText(cap)));
   }
   else { const tx=shown(m); strip.append(h("span",{class:"tx"+(plain(m)===false?" locked":"")}, plain(m)? richText(tx) : tx)); }
-  strip.append(h("span",{class:"mt"}, isStar(m)? h("span",{class:"mstar", title:"Starred"}, svg(ICX.star)) : "", m.edited? "edited · ":"", fmtTime(m.at), ticks(m, ch)));
+  (strip.querySelector(".mcapb")||strip).append(h("span",{class:"mt"}, isStar(m)? h("span",{class:"mstar", title:"Starred"}, svg(ICX.star)) : "", m.edited? "edited · ":"", fmtTime(m.at), ticks(m, ch)));
   el.append(h("span",{class:"swi swi-r","aria-hidden":"true"}, svg(IC.reply)));
-  el.append(h("div",{class:"brow"}, strip,
+  el.append(h("div",{class:"brow"}, mav||"", strip,
     !m.deleted && !m.pending && !S.selecting && S.canWrite && plain(m)!==false? h("button",{class:"fwdbtn", title:"Forward", "aria-label":"Forward message", onclick:e=>{ e.stopPropagation(); forwardMenu(m); }}, svg(ICF.fwd)) : "",
     !m.deleted && !S.selecting && S.canWrite? h("button",{class:"mchev", title:"Options", "aria-label":"Message options", onclick:e=>{ e.stopPropagation(); const st=e.currentTarget.closest(".msg"); holdMenu(m, st && st.querySelector(".strip")); }}, svg(ICF.chev)) : ""));
   if (!m.pending) attachGestures(el, strip, m);

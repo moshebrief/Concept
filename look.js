@@ -320,7 +320,9 @@ function lookCss(look) {
     out.push(`${R} body .rail .navb[aria-current="true"] .pill{background:rgba(255,255,255,.22)!important;color:#fff!important}`);
   }
   if (look.button === "gradient") {
-    out.push(`${R} body :is(.primary,.sendbtn,.roundgo,.actic,.mine .strip:not(.vstrip)){background-image:linear-gradient(100deg,${P.solid},${P.solid2})!important;border-color:transparent}`);
+    out.push(`${R} body :is(.primary,.sendbtn,.roundgo,.actic,.mine:not(.pics) .strip:not(.vstrip),.mine .mcapb){background-image:linear-gradient(100deg,${P.solid},${P.solid2})!important;border-color:transparent}`);
+    // the bubble tail sits at the right end of the gradient
+    out.push(`${R} body .mine .strip::after{background:${P.solid2}!important}`);
   }
   if (look.font !== "Standard") out.push(`${R}{--f-body:${stackOf(look.font)};--f-display:${stackOf(look.font)}}`, `${R} body{font-family:var(--f-body)}`);
   if (look.heading !== look.font) {
@@ -334,7 +336,8 @@ function lookCss(look) {
     out.push(`${R} body :is(.modal,.recbar):not(.lk *){border-radius:${px(24)}!important}`);
     out.push(`${R} body :is(.col,.person,.fab,.tcard):not(.lk *){border-radius:${px(18)}!important}`);
     out.push(`${R} body :is(.card,.lineitem,.acts,.picklist,.history,.contact,.action,.source,.threadbtn,.fab.mini):not(.lk *){border-radius:${px(14)}!important}`);
-    out.push(`${R} body :is(.strip,.primary,.ghost,.crow textarea,.knotbtn):not(.lk *){border-radius:${px(20)}!important}`);
+    out.push(`${R}{--bub-r:${px(19)};--bub-j:${px(5)}}`);   // bubbles keep their grouped corners and tails
+    out.push(`${R} body :is(.primary,.ghost,.crow textarea,.knotbtn):not(.lk *){border-radius:${px(20)}!important}`);
     out.push(`${R} body :is(.inp,.toast,.tbi,.search,.segs,.metabox,.pbtn,.pick,.phonefield,.phoneline,.sic,.chip):not(.lk *){border-radius:${px(10)}!important}`);
   }
   if (look.card === "glass") out.push(`${R} body :is(.card,.lineitem,.sgroup,.col):not(.lk *){background-color:color-mix(in srgb,var(--surface) 80%,transparent)!important}`);
