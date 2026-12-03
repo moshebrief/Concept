@@ -3540,3 +3540,39 @@ html body .overlay.tour.out{opacity:0}
 @media (prefers-reduced-motion:reduce){ .crow .sendbtn,.crow .micbtn{animation:none!important} }
 /* touch screens: no sticky grey hover band on chat rows */
 @media (hover:none){ .lineitem:not([aria-current="true"]):hover{background:transparent!important} }
+
+/* ===== Transfer chats (phone to phone) ===== */
+.xfwrap{display:flex;flex-direction:column;align-items:stretch;gap:14px;padding:8px 6px 4px;max-width:420px;width:100%;margin:0 auto}
+.xfart{align-self:center;width:176px;margin:10px 0 6px;color:var(--cobalt)}
+.xfart svg{display:block;width:100%;height:auto;overflow:visible}
+.xfart .xfp{fill:var(--surface);stroke:var(--ink);stroke-opacity:.22;stroke-width:1.5}
+.xfart .xfn{fill:var(--ink);opacity:.18}
+.xfart .xfmsg rect{fill:var(--ink);opacity:.1}
+.xfart .xfmsg rect.me{fill:var(--cobalt);opacity:.85}
+.xfart .xfmsg.r{opacity:.35}
+.xfart .xftrack{stroke:var(--rule);stroke-width:2;stroke-dasharray:2 6;stroke-linecap:round}
+.xfart .xfdot{fill:var(--cobalt);opacity:.25}
+.xfart.moving .xfdot{animation:xfdot 1.2s ease-in-out infinite}
+.xfart.moving .d2{animation-delay:.2s}.xfart.moving .d3{animation-delay:.4s}
+.xfart.moving .xfmsg.r{opacity:.85;transition:opacity .6s}
+@keyframes xfdot{0%,100%{opacity:.2}40%{opacity:1}}
+.xfart .xfok{fill:#1fa855}
+.xfart .xfokp{fill:none;stroke:#fff;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+.xfart .xfdone{transform-origin:80px 52px;transform-box:view-box;animation:xfpop .4s cubic-bezier(.2,1.3,.4,1)}
+@keyframes xfpop{from{transform:scale(.4);opacity:0}to{transform:none;opacity:1}}
+.xfh{margin:0;text-align:center;font:650 22px/1.25 var(--f-display);letter-spacing:-.01em;color:var(--ink)}
+.xfp1{margin:-4px 8px 0;text-align:center;font-size:15px;line-height:1.45;color:var(--muted)}
+.xfcode{align-self:center;margin:6px 0 0;padding:14px 26px;border-radius:14px;background:var(--fill);font:650 36px/1 var(--f-display);letter-spacing:.24em;text-indent:.24em;color:var(--ink);font-variant-numeric:tabular-nums}
+.xfwait{display:flex;align-items:center;justify-content:center;gap:8px;color:var(--muted);font-size:13.5px}
+.xfwait .spin{width:14px;height:14px}
+.xfprog{display:grid;gap:8px;margin:6px 4px 0}
+.xfrow{display:flex;justify-content:space-between;font-size:14px;font-weight:550;color:var(--ink)}
+.xfpct{color:var(--muted);font-variant-numeric:tabular-nums;font-weight:500}
+.xfbar{height:6px;border-radius:99px;background:var(--fill);overflow:hidden}
+.xfbar i{display:block;height:100%;border-radius:inherit;background:var(--cobalt);transition:width .5s ease}
+.xfsub{font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.xferr{margin:0;text-align:center;font-size:14px;color:#d93b3b}
+.xfacts{display:flex;flex-direction:column;align-items:stretch;gap:4px;margin-top:10px}
+.xflink{align-self:center;background:none;border:0;padding:10px 14px;color:var(--cobalt);font:500 15px/1.3 var(--f-body);cursor:pointer;border-radius:10px}
+.xflink:hover{background:var(--fill)}
+@media (prefers-reduced-motion:reduce){.xfart.moving .xfdot,.xfart .xfdone{animation:none}.xfbar i{transition:none}}
