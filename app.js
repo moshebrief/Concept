@@ -1248,7 +1248,7 @@ function renderSettings(){
     row(ICF.drop, "Accent color", h("div",{class:"swatches"}, ACCENTS.map(([n,c])=>h("button",{class:"sw"+((p.accent||"#0A6CFF")===c?" on":""), style:`--sw:${c}`, title:n, "aria-label":n+" accent", onclick:()=>setPref("accent", c==="#0A6CFF"? "" : c)}))), window.Look && Look.active()? "My theme decides this while it's on" : "")));
   w.append(...group("Chats",
     row(ICF.image, "Chat wallpaper", h("button",{class:"iconbtn", title:"Change wallpaper", "aria-label":"Change wallpaper", onclick:openWallpaper}, svg(IC.arrow)), wpMode()==="photo"? "Your photo" : wpMode()==="plain"? "Plain" : "Tools"),
-    h("button",{class:"srow pick", onclick:()=>openTransfer()}, h("span",{class:"sic"}, svg(ICF.cell)), h("span",{class:"stx"}, h("b",{},"Move chats to a new phone"), h("span",{}, "Bring everything over from your old phone")), svg(IC.arrow)),
+    h("button",{class:"srow pick", onclick:()=>openTransfer()}, h("span",{class:"sic"}, svg(ICF.cell)), h("span",{class:"stx"}, h("b",{},"Transfer chats"), h("span",{}, "Copy your chats from your old phone")), svg(IC.arrow)),
     h("button",{class:"srow pick", onclick:openBackup}, h("span",{class:"sic"}, svg(ICF.lock)), h("span",{class:"stx"}, h("b",{},"Chat backup"), h("span",{}, NATIVE? (PLAT==="android"? "With your Google backup" : "With your iCloud Backup") : "Save your chats to a file")), h("span",{class:"sval"}, (S.prefs.backup||{}).last? fmtShort(S.prefs.backup.last) : "Never"), svg(IC.arrow)),
     h("button",{class:"srow pick", onclick:openStorage}, h("span",{class:"sic", style:"background:#34C759"}, svg(STORAGE_IC)), h("span",{class:"stx"}, h("b",{},"Storage and data"), h("span",{}, "Manage what's saved on this phone")), h("span",{class:"sval", id:"s-store"}, SET_CACHE.store), svg(IC.arrow)),
     row(IC.send, "Enter key sends", toggle("enterSends", true)),
@@ -3798,8 +3798,20 @@ async function xfGet(path){ if (!SB || S.mode!=="live") { if (!XF_MEM[path]) thr
   const r=await fetch(blobUrl(path), {cache:"no-store"}); if (!r.ok) throw new Error("gone"); return new Uint8Array(await r.arrayBuffer()); }
 async function xfDrop(paths){ if (!paths || !paths.length) return; if (!SB || S.mode!=="live") { paths.forEach(p=>delete XF_MEM[p]); return; } try { await SB.storage.from("media").remove(paths); } catch {} }
 const xfSet = patch => store.set(XF_PATH(), {...(XF.doc||{}), ...patch, t:now()}).catch(()=>{});
-const xfCode = c => h("div",{class:"xfcode", "aria-label":"Code "+String(c).split("").join(" ")}, String(c).split("").map(d=>h("span",{}, d)));
-const xfBar = (pct, label) => h("div",{class:"xfprog"}, h("div",{class:"xfbar"}, h("i",{style:`width:${Math.max(3, Math.min(100, pct|0))}%`})), h("span",{class:"xflabel"}, label));
+const xfCode = c => h("div",{class:"xfcode", "aria-label":"Code "+String(c).split("").join(" ")}, String(c));
+const xfBar = (pct, label, sub) => h("div",{class:"xfprog"},
+  h("div",{class:"xfrow"}, h("span",{}, label), h("span",{class:"xfpct"}, Math.max(0, Math.min(100, pct|0))+"%")),
+  h("div",{class:"xfbar", role:"progressbar", "aria-valuenow":String(pct|0), "aria-valuemin":"0", "aria-valuemax":"100"}, h("i",{style:`width:${Math.max(2, Math.min(100, pct|0))}%`})),
+  sub? h("span",{class:"xfsub"}, sub) : "");
+// Two phones with the chats travelling between them (a check mark once it's done).
+const XF_ART = state => {
+  const phone = x => `<rect x="${x}" y="14" width="44" height="76" rx="9" class="xfp"/><rect x="${x+16}" y="20" width="12" height="3" rx="1.5" class="xfn"/>`;
+  const mid = state==="done"
+    ? `<g class="xfdone"><circle cx="80" cy="52" r="15" class="xfok"/><path d="M73 52.5l5 5 9.5-10" class="xfokp"/></g>`
+    : `<path d="M52 52h56" class="xftrack"/><circle cx="62" cy="52" r="3" class="xfdot d1"/><circle cx="80" cy="52" r="3" class="xfdot d2"/><circle cx="98" cy="52" r="3" class="xfdot d3"/>`;
+  return h("div",{class:"xfart"+(state==="busy"?" moving":""), "aria-hidden":"true", html:`<svg viewBox="0 0 160 104">${phone(4)}${phone(112)}<g class="xfmsg"><rect x="12" y="34" width="22" height="7" rx="3.5"/><rect x="18" y="45" width="22" height="7" rx="3.5" class="me"/><rect x="12" y="56" width="16" height="7" rx="3.5"/></g><g class="xfmsg r"><rect x="120" y="34" width="22" height="7" rx="3.5"/><rect x="126" y="45" width="22" height="7" rx="3.5" class="me"/><rect x="120" y="56" width="16" height="7" rx="3.5"/></g>${mid}</svg>`});
+};
+const xfHead = (title, text) => [h("h2",{class:"xfh"}, title), text? h("p",{class:"xfp1"}, text) : ""];
 const xfLive = d => d && d.tid && (d.state==="asked"? now()-(d.at||0) < XF_ASK_MS : now()-(d.at||0) < XF_KEEP_MS);
 
 // Every device watches the account's transfer record (only this person can read it).
@@ -3824,34 +3836,26 @@ function onXfer(d){
 function openTransfer(welcome){
   if (XF.close) { XF.close(); }
   XF.role="new"; XF.err=""; XF.busy=""; XF.pct=0; XF.n=0;
-  XF.close=sheet(welcome? "Bring your chats over" : "Move chats to this phone", (draw, close)=>{
+  const here = NATIVE? "phone" : "device";
+  XF.close=sheet("Transfer chats", (draw, close)=>{
     XF.draw=draw;
     const d=XF.doc && XF.doc.dev===XDEV? XF.doc : null;
     const st=XF.busy? "busy" : !d? "start" : d.state;
-    if (XF.n) return [
-      h("div",{class:"xfhero ok"}, h("span",{class:"xfic"}, svg(ICF.check))),
-      h("b",{class:"xftitle"}, "Your chats are here"),
-      h("p",{class:"note xfnote"}, XF.n.toLocaleString()+" messages, with their photos, videos and voice notes, are now on this "+(NATIVE?"phone":"device")+"."),
-      h("button",{class:"primary wide", onclick:close}, "Done")];
-    if (st==="busy") return [h("div",{class:"xfhero"}, h("span",{class:"xfic"}, svg(ICF.cell))), h("b",{class:"xftitle"}, "Moving your chats"), xfBar(XF.pct, XF.busy), h("p",{class:"note xfnote"}, "Keep Task Message open on both devices until it's done.")];
-    if (st==="asked" || st==="sending" || st==="ready") return [
-      h("div",{class:"xfhero"}, h("span",{class:"xfic"}, svg(ICF.cell))),
-      h("b",{class:"xftitle"}, st==="asked"? "Now open Task Message on your old phone" : "Your old phone is sending your chats"),
-      st==="asked"? h("p",{class:"note xfnote"}, "It will ask “Move your chats to your new phone?”. Tap Send only if it shows this same code:") : "",
-      xfCode(d.code),
-      st==="asked"? h("div",{class:"xfwait"}, h("span",{class:"spin dark"}), "Waiting for your old phone…")
-        : xfBar(d.pct||0, d.msg||"Packing your chats…"),
-      h("button",{class:"ghost", style:"align-self:center", onclick:()=>{ xfSet({state:"cancelled"}); close(); }}, "Cancel")];
-    return [
-      h("div",{class:"xfhero"}, h("span",{class:"xfic"}, svg(ICF.cell))),
-      h("b",{class:"xftitle"}, welcome? "Got a new phone?" : "Move your chats here"),
-      h("ol",{class:"xfsteps"},
-        h("li",{}, "Keep your old phone nearby, signed in to Task Message."),
-        h("li",{}, "Tap Start. A code appears here."),
-        h("li",{}, "Open Task Message on your old phone and tap Send when it shows the same code.")),
-      XF.err? h("p",{class:"note xferr"}, XF.err) : "",
-      h("button",{class:"primary wide", onclick:startTransfer}, "Start"),
-      h("button",{class:"xflink", onclick:()=>{ close(); openBackup(); }}, "Don't have your old phone? Restore from a backup")];
+    const wrap = (...k) => h("div",{class:"xfwrap"}, ...k);
+    if (XF.n) return wrap(XF_ART("done"), ...xfHead("Transfer complete", XF.n.toLocaleString()+" messages and their photos, videos and voice notes are now on this "+here+"."),
+      h("div",{class:"xfacts"}, h("button",{class:"primary wide", onclick:close}, "Done")));
+    if (st==="busy") return wrap(XF_ART("busy"), ...xfHead("Transferring chats", "Keep both devices nearby with Task Message open."), xfBar(XF.pct, XF.busy.split(" · ")[0], XF.busy.split(" · ")[1]));
+    if (st==="sending" || st==="ready") return wrap(XF_ART("busy"), ...xfHead("Transferring chats", "Keep both devices nearby with Task Message open."), xfBar(d.pct||0, "Preparing on your old phone", d.msg && d.msg!=="Sent"? d.msg : ""),
+      h("div",{class:"xfacts"}, h("button",{class:"xflink", onclick:()=>{ xfSet({state:"cancelled"}); close(); }}, "Cancel transfer")));
+    if (st==="asked") return wrap(XF_ART(), ...xfHead("Continue on your old phone", "Open Task Message on your old phone and confirm the transfer. Check that it shows this code."),
+      xfCode(d.code), h("div",{class:"xfwait"}, h("span",{class:"spin dark"}), "Waiting for your old phone"),
+      h("div",{class:"xfacts"}, h("button",{class:"xflink", onclick:()=>{ xfSet({state:"cancelled"}); close(); }}, "Cancel")));
+    return wrap(XF_ART(), ...xfHead(welcome? "Transfer chats from your old phone" : "Transfer chats to this "+here,
+        "Copy your messages, photos, videos and voice notes from your old phone. Keep both devices nearby with Task Message open."),
+      XF.err? h("p",{class:"xferr", role:"alert"}, XF.err) : "",
+      h("div",{class:"xfacts"},
+        h("button",{class:"primary wide", onclick:startTransfer}, "Continue"),
+        h("button",{class:"xflink", onclick:()=>{ close(); openBackup(); }}, "Restore from a backup instead")));
   }, {onClose:()=>{ XF.draw=null; XF.close=null; const d=XF.doc; if (d && d.dev===XDEV && d.state==="asked") xfSet({state:"cancelled"}); }});
 }
 async function startTransfer(){
@@ -3863,21 +3867,21 @@ async function startTransfer(){
 }
 async function receiveTransfer(d){
   if (!XF.close) openTransfer();
-  XF.busy="Downloading your chats…"; XF.pct=5; XF.draw&&XF.draw();
+  XF.busy="Receiving"; XF.pct=5; XF.draw&&XF.draw();
   try {
     const parts=[]; let got=0;
-    for (let i=0;i<d.parts.length;i++) { parts.push(await xfGet(d.parts[i])); got+=parts[i].length; XF.pct=5+Math.round(70*got/Math.max(1,d.size||got)); XF.busy=`Downloading your chats… ${fmtSize(got)}${d.size? " of "+fmtSize(d.size):""}`; XF.draw&&XF.draw(); }
+    for (let i=0;i<d.parts.length;i++) { parts.push(await xfGet(d.parts[i])); got+=parts[i].length; XF.pct=5+Math.round(70*got/Math.max(1,d.size||got)); XF.busy=`Receiving · ${fmtSize(got)}${d.size? " of "+fmtSize(d.size):""}`; XF.draw&&XF.draw(); }
     const all=new Uint8Array(got); let o=0; for (const p of parts) { all.set(p,o); o+=p.length; }
-    XF.busy="Putting your chats in place…"; XF.pct=85; XF.draw&&XF.draw();
+    XF.busy="Restoring"; XF.pct=85; XF.draw&&XF.draw();
     const n=await restoreBackup(await readBackup(all));
     ls.set("bkOk:"+S.me, true); ls.set("xferOffered:"+S.me, true);
     XF.n=n||1; XF.busy=""; XF.pct=100;
     await xfDrop(d.parts);
     await store.set(XF_PATH(), {...d, state:"done", n, parts:[], t:now()}).catch(()=>{});
-    XF.draw&&XF.draw(); toast((n||0).toLocaleString()+" messages moved to this "+(NATIVE?"phone":"device"));
+    XF.draw&&XF.draw(); 
   } catch (e) {
     XF.busy=""; XF.seen.delete(d.tid+":got");
-    XF.err = e && e.message==="otheraccount"? "Those chats belong to a different account." : "The chats couldn't be downloaded. Tap Start to try again.";
+    XF.err = e && e.message==="otheraccount"? "These chats belong to a different account." : "The transfer didn't finish. Check your connection and try again.";
     await xfDrop(d.parts); await store.set(XF_PATH(), {...d, state:"failed", parts:[], t:now()}).catch(()=>{});
     XF.doc=null; XF.draw&&XF.draw();
   }
@@ -3891,29 +3895,26 @@ async function offerSend(d){
   if (XF.close) XF.close();
   XF.role="old"; XF.err=""; XF.busy=""; XF.pct=0; XF.n=0;
   const id=d.tid;
-  XF.close=sheet("Move your chats to your new phone?", (draw, close)=>{
+  XF.close=sheet("Transfer chats", (draw, close)=>{
     XF.draw=draw;
+    const wrap = (...k) => h("div",{class:"xfwrap"}, ...k);
     const cur=XF.doc && XF.doc.tid===id? XF.doc : null;
-    if (!cur || cur.state==="cancelled" || cur.state==="failed") return [
-      h("b",{class:"xftitle"}, cur && cur.state==="failed"? "The move didn't finish" : "The new phone stopped the move"),
-      h("p",{class:"note xfnote"}, cur && cur.state==="failed"? "Nothing was lost. Start again on your new phone." : "Nothing was sent."),
-      h("button",{class:"primary wide", onclick:close}, "OK")];
-    if (cur.state==="done") return [
-      h("div",{class:"xfhero ok"}, h("span",{class:"xfic"}, svg(ICF.check))),
-      h("b",{class:"xftitle"}, "Your chats are on your new phone"),
-      h("p",{class:"note xfnote"}, (cur.n||0).toLocaleString()+" messages were moved. This "+(NATIVE?"phone":"device")+" keeps its own copy too."),
-      h("button",{class:"primary wide", onclick:close}, "Done")];
-    if (cur.state==="sending" || cur.state==="ready" || XF.busy) return [
-      h("div",{class:"xfhero"}, h("span",{class:"xfic"}, svg(ICF.cell))),
-      h("b",{class:"xftitle"}, cur.state==="ready"? "Your new phone is picking up your chats" : "Sending your chats"),
-      xfBar(cur.state==="ready"? 100 : XF.busy? XF.pct : (cur.pct||0), cur.state==="ready"? "Sent — waiting for your new phone to finish" : (XF.busy||cur.msg||"Packing your chats…")),
-      h("p",{class:"note xfnote"}, "Keep Task Message open on both devices until it's done.")];
-    return [
-      h("div",{class:"xfhero"}, h("span",{class:"xfic"}, svg(ICF.cell))),
-      h("p",{class:"note xfnote"}, "Your "+(cur.kind||"new phone")+" is asking for your chats, photos, videos and voice notes. Send only if it shows this same code:"),
+    if (!cur || cur.state==="cancelled" || cur.state==="failed") return wrap(XF_ART(), ...xfHead(cur && cur.state==="failed"? "Transfer didn't finish" : "Transfer cancelled",
+        cur && cur.state==="failed"? "Nothing was lost. Start the transfer again on your new phone." : "Nothing was sent."),
+      h("div",{class:"xfacts"}, h("button",{class:"primary wide", onclick:close}, "OK")));
+    if (cur.state==="done") return wrap(XF_ART("done"), ...xfHead("Transfer complete", (cur.n||0).toLocaleString()+" messages were copied to your new phone. This "+(NATIVE?"phone":"device")+" keeps its own copy."),
+      h("div",{class:"xfacts"}, h("button",{class:"primary wide", onclick:close}, "Done")));
+    if (cur.state==="sending" || cur.state==="ready" || XF.busy) {
+      const pct = cur.state==="ready"? 100 : XF.busy? XF.pct : (cur.pct||0);
+      const lab = cur.state==="ready"? "Finishing on your new phone" : (XF.busy||cur.msg||"Preparing").split(" · ")[0];
+      const sub = cur.state==="ready"? "" : (XF.busy||cur.msg||"").split(" · ")[1]||"";
+      return wrap(XF_ART("busy"), ...xfHead("Transferring chats", "Keep both devices nearby with Task Message open."), xfBar(pct, lab, sub));
+    }
+    return wrap(XF_ART(), ...xfHead("Transfer chats to your new "+((cur.kind||"phone").replace(/^Android /,"")), "A new "+(cur.kind||"phone")+" signed in to your account is asking for your chats. Only continue if it shows this code."),
       xfCode(cur.code),
-      h("button",{class:"primary wide", onclick:()=>sendTransfer(cur)}, "Send my chats"),
-      h("button",{class:"ghost", style:"align-self:center", onclick:()=>{ store.set(XF_PATH(), {...cur, state:"cancelled", t:now()}).catch(()=>{}); close(); toast("Nothing was sent"); }}, "That's not me")];
+      h("div",{class:"xfacts"},
+        h("button",{class:"primary wide", onclick:()=>sendTransfer(cur)}, "Transfer"),
+        h("button",{class:"xflink", onclick:()=>{ store.set(XF_PATH(), {...cur, state:"cancelled", t:now()}).catch(()=>{}); close(); }}, "Decline")));
   }, {onClose:()=>{ XF.draw=null; XF.close=null; }});
 }
 async function sendTransfer(d){
@@ -3922,23 +3923,23 @@ async function sendTransfer(d){
   const fresh=await store.get(XF_PATH()).catch(()=>null);
   if (!fresh || fresh.tid!==d.tid || fresh.state!=="asked") { XF.doc=fresh; XF.draw&&XF.draw(); return; }
   let lastPush=0; const push=(pct, msg, force)=>{ XF.pct=pct; XF.busy=msg; XF.draw&&XF.draw(); if (force || now()-lastPush>1500) { lastPush=now(); store.set(XF_PATH(), {...d, state:"sending", from:XDEV, pct, msg, t:now()}).catch(()=>{}); } };
-  push(2, "Packing your chats…", true);
+  push(2, "Preparing", true);
   const paths=[];
   try {
     let total=S.channels.length||1;
-    const r=await buildBackup(true, t=>{ const m=/(\d+)\/(\d+)/.exec(t); if (m) { total=+m[2]; push(2+Math.round(48*(+m[1])/total), "Packing your chats… "+m[1]+" of "+m[2]); } else push(50, "Packing your chats…"); });
+    const r=await buildBackup(true, t=>{ const m=/(\d+)\/(\d+)/.exec(t); if (m) { total=+m[2]; push(2+Math.round(48*(+m[1])/total), "Preparing · Chat "+m[1]+" of "+m[2]); } else push(50, "Preparing"); });
     const bytes=r.bytes, n=Math.max(1, Math.ceil(bytes.length/XF_PART));
     for (let i=0;i<n;i++) {
       const p=`${S.me}/xfer-${d.tid}-${i}.bin`;
       await xfPut(p, bytes.subarray(i*XF_PART, Math.min(bytes.length,(i+1)*XF_PART))); paths.push(p);
-      push(50+Math.round(48*(i+1)/n), `Sending… ${fmtSize(Math.min(bytes.length,(i+1)*XF_PART))} of ${fmtSize(bytes.length)}`);
+      push(50+Math.round(48*(i+1)/n), `Sending · ${fmtSize(Math.min(bytes.length,(i+1)*XF_PART))} of ${fmtSize(bytes.length)}`);
     }
     XF.busy=""; XF.pct=100;
     await guarded(store.set(XF_PATH(), {...d, state:"ready", from:XDEV, parts:paths, size:bytes.length, count:r.count, pct:100, msg:"Sent", t:now()}));
   } catch (e) {
     XF.busy=""; await xfDrop(paths);
     store.set(XF_PATH(), {...d, state:"failed", from:XDEV, parts:[], t:now()}).catch(()=>{});
-    toast("Couldn't send your chats. Check your connection and try again.");
+    toast("The transfer didn't finish. Check your connection and try again.");
   }
   XF.draw&&XF.draw();
 }
