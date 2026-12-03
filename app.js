@@ -2631,11 +2631,21 @@ function ticks(m, c){
 const MEDIA_CACHE={}, MEDIA_P={};
 function plainP(m){ if (m.local) return m.local; if (m.payload) return m.payload; if (!m.penc) return null; const v=DEC.get(decKey(m.penc)); if (v===undefined) return null; if (v===false) return false; try { return JSON.parse(v); } catch { return false; } }
 function richLabel(kind, sub, n){ if (kind==="voice") return "🎤 Voice note"; if (kind==="media") return sub==="video"? "🎥 Video" : sub==="file"? "📄 Document" : (n>1? "📷 "+n+" photos" : "📷 Photo"); if (kind==="contact") return "👤 Contact"; if (kind==="location") return "📍 Location"; return ""; }
+// The chat list remembers each chat's last unlocked preview on this phone, so opening the app shows the chats
+// straight away instead of a lock while the messages are being unlocked.
+let PVC=null, PVC_T=0;
+function pvCache(){ if (!PVC || PVC.me!==S.me) PVC={me:S.me, m:new Map(Object.entries(ls.get("pvc:"+S.me, {})))}; return PVC; }
+function pvText(l){
+  const v=plain(l), c=pvCache(), k=decKey(l.enc);
+  if (typeof v==="string") { if (c.m.get(k)!==v) { c.m.delete(k); c.m.set(k, v); while (c.m.size>400) c.m.delete(c.m.keys().next().value);
+      clearTimeout(PVC_T); PVC_T=setTimeout(()=>ls.set("pvc:"+c.me, Object.fromEntries(c.m)), 800); } return v; }
+  const was=c.m.get(k); return typeof was==="string"? was : (v===false && E2E.ready? LOCKED : "");
+}
 function lastPreview(l){
-  if (!l || !hereOK(l, NATIVE_APP()? {has:()=>true} : null)) return ""; const cap = l.enc? shown(l) : (l.text||"");
+  if (!l || !hereOK(l, NATIVE_APP()? {has:()=>true} : null)) return ""; const cap = l.enc? pvText(l) : (l.text||"");
   const lab = richLabel(l.kind, l.sub, l.n);
   if (lab) return cap && cap!=="🔒 …"? lab+" · "+cap : lab;
-  return cap || "Message deleted";
+  return cap || (l.enc? "" : "Message deleted");
 }
 function ensureMedia(it){
   if (!it) return Promise.reject(new Error("none"));
@@ -4425,7 +4435,7 @@ function renderThread(){
     h("button",{class:"tinfo", "aria-label":"Chat info", onclick:()=>openChatInfo(c)}, chanGlyph(c),
       h("div",{class:"t"}, h("b",{},chanTitle(c)), h("span",{id:"thead-sub", "data-orig":theadSub(c)}, theadSub(c)))),
     h("span",{class:"grow"}),
-    c.kind!=="task" && subsOf(c.id).length? h("button",{class:"iconbtn subsbtn", title:"Task conversations", "aria-label":"Task conversations in this chat", onclick:e=>{ const r=e.currentTarget.getBoundingClientRect(); subsMenu(c, r.right, r.bottom); }}, svg(IC.thread), h("b",{}, subsOf(c.id).length), subsOf(c.id).some(unread)? h("i",{class:"tdot"}) : "") : "",
+    c.kind!=="task" && subsOf(c.id).length? h("button",{class:"iconbtn subsbtn"+(subsOf(c.id).some(unread)?" new":""), title:"Task conversations", "aria-label":"Task conversations in this chat", onclick:e=>{ const r=e.currentTarget.getBoundingClientRect(); subsMenu(c, r.right, r.bottom); }}, svg(IC.thread), h("b",{}, subsOf(c.id).length), subsOf(c.id).some(unread)? h("i",{class:"tdot"}) : "") : "",
     c.kind==="task" && S.channels.find(z=>z.id===c.parent)? h("button",{class:"iconbtn", title:"Back to the main chat", "aria-label":"Open the main chat", onclick:()=>selectChannel(c.parent)}, (()=>{ const g=chanGlyph(S.channels.find(z=>z.id===c.parent)); g.classList.add("mini"); return g; })()) : "",
     (()=>{ if (c.kind!=="dm") return ""; const ph=(S.teamDocs[(c.members||[]).find(x=>x!==S.me)]||{}).phone; return ph? h("a",{class:"iconbtn hcall", href:telHref(ph), title:"Call "+ph, "aria-label":"Call "+ph+" with your phone"}, svg(IC.phone)) : ""; })(),
     c.kind==="task" && S.tasks.find(x=>x.id===c.taskId)? h("button",{class:"iconbtn", title:"View task", "aria-label":"View task", onclick:()=>openTask(c.taskId)}, svg(IC.knot)) :
