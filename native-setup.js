@@ -39,7 +39,7 @@ function web() {
   const out = path.join(ROOT, "www");
   fs.rmSync(out, { recursive: true, force: true });
   fs.mkdirSync(out, { recursive: true });
-  const files = ["index.html", "styles.css", "tones.js", "app.js", "config.js", "supabase.js", "591.supabase.js",
+  const files = ["index.html", "styles.css", "tones.js", "look.js", "app.js", "config.js", "supabase.js", "591.supabase.js",
                  "manifest.json", "icon.svg", "icon-192.png", "icon-512.png", "privacy.html", "terms.html"];
   for (const f of files) {
     const src = path.join(ROOT, f);
@@ -256,7 +256,7 @@ function ios() {
   add("NSMicrophoneUsageDescription", "<string>Task Message uses the microphone so you can record voice notes.</string>");
   add("NSPhotoLibraryUsageDescription", "<string>Task Message lets you choose photos and videos to send in chats.</string>");
   add("NSPhotoLibraryAddUsageDescription", "<string>Task Message can save photos and videos you receive.</string>");
-  add("NSContactsUsageDescription", "<string>Task Message checks your contacts to show which of your friends use Task Message. Your address book is not uploaded.</string>");
+  add("NSContactsUsageDescription", "<string>Task Message sends your contacts' phone numbers (not their names) to its server to show which of your friends use Task Message.</string>");
   add("NSLocationWhenInUseUsageDescription", "<string>Task Message uses your location only when you choose to share it in a chat.</string>");
   add("UIBackgroundModes", "<array>\n\t\t<string>remote-notification</string>\n\t</array>");
   add("UIRequiresFullScreen", "<true/>");

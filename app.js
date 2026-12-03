@@ -215,14 +215,15 @@ function subscribeAll(){
   loadPins(); loadNotes(); watchBadge(); loadAddr(); startE2E(); startLinkedWatch(); loadSched(); receiveHistory(); watchRestores(); setTimeout(()=>requestRestore(false), 9000);
   store.sub("keys", rows => { S.keys=Object.fromEntries(rows.map(r=>[r.id, r.devices||{}])); if (E2E.ready) S.keys[S.me]={...(S.keys[S.me]||{}), [E2E.dev]:E2E.pub}; });
   store.sub("team", async rows => { LOCAL.save("team", rows); S.team=rows.map(r=>r.id); S.teamDocs=Object.fromEntries(rows.map(r=>[r.id,r])); if (!Object.keys(PROF).length || rows.some(r=>!PROF[r.id])) loadProfileData(); profileSignal(rows); if (S.mode==="live") for (const r of rows) S.people[r.id]={id:r.id, name:r.name||r.phone||"Someone", avatarUrl:r.photo||"", color:colorFor(r.id)}; applyProfiles(); matchAddr(); await resolvePeople(S.team); scheduleRender(); });
-  store.sub("teams", rows => { S.teams=rows; scheduleRender(); });
+  store.sub("teams", rows => { S.teams=rows; applyStages(); scheduleRender(); });
   store.sub("invites", rows => { S.invites=rows; scheduleRender(); });
   store.sub("contacts", async rows => { S.allContacts=Object.fromEntries(rows.map(r=>[r.id, r.ids||[]])); S.contacts=S.allContacts[S.me]||[]; await resolvePeople(Object.keys(S.allContacts)); scheduleRender(); });
   store.sub("channels", async rows => {
     try { answerRestores(rows); } catch {}
     S.channels = rows.filter(c => c.kind!=="dm" || (c.members||[]).includes(S.me)).sort((a,b)=>((b.last&&b.last.at)||b.at||0)-((a.last&&a.last.at)||a.at||0));
     await resolvePeople(rows.flatMap(c=>[...(c.members||[]), c.last&&c.last.by]).filter(Boolean));
-    if (!S.active || !S.channels.find(c=>c.id===S.active)) S.active = S.channels[0] ? S.channels[0].id : null;
+    // Fall back to a chat that's actually in the list: never one the person deleted (with nothing new since) or archived.
+    if (!S.active || !S.channels.find(c=>c.id===S.active)) { const cl=S.nt.cleared||{}, ar=S.nt.arch||[]; const f=S.channels.find(c=>!(cl[c.id] && ((c.last&&c.last.at)||0)<=cl[c.id]) && !ar.includes(c.id)); S.active = f? f.id : null; }
     IB.ready=true;
     decryptMany(S.channels.map(c=>c.last&&c.last.enc)).then(ch=>{ if (ch) scheduleRender(); });
     LOCAL.save("channels", S.channels); syncSoon(); noticeIncoming(S.channels); countIncoming(); rtSync(); ackDelivered(); if (S.inThread && S.view==="chats") ackRead(S.channels.find(c=>c.id===S.active));
@@ -255,8 +256,10 @@ function openMsgs(){
   });
 }
 let _initP=null; function initPromise(){ return Promise.race([new Promise(r=>{ const t=setInterval(()=>{ if (E2E.ready){ clearInterval(t); r(); } },50); setTimeout(()=>{ clearInterval(t); r(); },1500); })]); }
-function markRead(){ if (!S.active) return; ucClear(S.active); if ((S.nt.unr||[]).includes(S.active)) { S.nt.unr=S.nt.unr.filter(x=>x!==S.active); saveNt(); } const c=S.channels.find(x=>x.id===S.active); const t=(c&&c.last&&c.last.at)||now(); S.lastRead[S.active]=t; ls.set("lastRead", S.lastRead); if (S.inThread || window.innerWidth>860) ackRead(c); }
-const unread = c => (c.last && c.last.by!==S.me && c.last.at > Math.max(S.lastRead[c.id]||0, readFloor()) && c.id!==S.active) || ((S.nt.unr||[]).includes(c.id) && !(c.id===S.active && S.inThread));
+// A chat is only "being read" while it is on screen: open on a phone, or shown beside the list on a wide screen.
+const viewing = id => !!id && id===S.active && S.view==="chats" && (S.inThread || window.innerWidth>860);
+function markRead(){ if (!S.active || !viewing(S.active)) return; ucClear(S.active); if ((S.nt.unr||[]).includes(S.active)) { S.nt.unr=S.nt.unr.filter(x=>x!==S.active); saveNt(); } const c=S.channels.find(x=>x.id===S.active); const t=(c&&c.last&&c.last.at)||now(); S.lastRead[S.active]=t; ls.set("lastRead", S.lastRead); if (S.inThread || window.innerWidth>860) ackRead(c); }
+const unread = c => (c.last && c.last.by!==S.me && c.last.at > Math.max(S.lastRead[c.id]||0, readFloor()) && !viewing(c.id)) || ((S.nt.unr||[]).includes(c.id) && !viewing(c.id));
 
 // ---------- actions ----------
 async function sendMessage(text){
@@ -265,7 +268,14 @@ async function sendMessage(text){
   clearTimeout(TYP_STOP); sendAct("stop"); UNREAD_MARK=null;
   if (vd && !S.editing) { S.vdraft=null; if (DRAFT_AUDIO) DRAFT_AUDIO.pause(); render(true); sendVoice(vd.blob, vd.dur, vd.peaks, null, {}, text); return; }
   const chn=S.channels.find(c=>c.id===S.active)||{}; const members=chn.members||[S.me];
-  if (S.editing) { const id=S.editing; S.editing=null; if (await canSeal(members)) { const {env}=await seal(text, members); await guarded(store.update(`channels/${S.active}/messages/${id}`, {enc:env, text:"", edited:true})); } else await guarded(store.update(`channels/${S.active}/messages/${id}`, {text, edited:true})); render(true); return; }
+  if (S.editing) { const id=S.editing, ecid=S.active; S.editing=null; EDIT_SEED=null; const om=S.msgs.find(m=>m.id===id);
+    // An edit always replaces the old text completely (enc:null removes an old encrypted copy).
+    let patch, last=null;
+    if (await canSeal(members)) { const {env}=await seal(text, members); patch={enc:env, text:"", edited:true}; last={enc:env, text:""}; }
+    else { patch={text, enc:null, edited:true}; last={text:text.slice(0,120), enc:null}; }
+    await guarded(store.update(`channels/${ecid}/messages/${id}`, patch));
+    if (om && chn.last && chn.last.at===om.at && chn.last.by===S.me) store.update(`channels/${ecid}`, {last:{...chn.last, ...last, enc:last.enc||undefined}}).catch(()=>{});
+    render(true); return; }
   const extra={}; if (S.replyTo) extra.replyTo=S.replyTo; if (S.statusReply) { extra.statusQuote=S.statusReply; S.statusReply=null; }
   const ments=(S.pendingMentions||[]).filter(mid=>members.includes(mid) && text.includes("@"+nameOf(mid).replace(/^Example:\s*/,"").split(" ")[0])); S.pendingMentions=[]; if (ments.length) extra.mentions=ments;
   const hadBar=!!S.replyTo || S.asTask; S.replyTo=null; const asTask=S.asTask; S.asTask=false;
@@ -273,11 +283,11 @@ async function sendMessage(text){
   addPending({id, cid, by:S.me, at:now(), text, pending:true, ...extra});
   if (hadBar) render(true);
   if (S.mode==="demo") setTimeout(()=>demoTyping(cid), 900);
-  try { const sent=await sendTextTo(cid, text, extra, id); const pm=S.pend.find(p=>p.id===id); if (pm && SB) { pm.pending=false; scheduleRender(); } if (asTask) quickTask([sent]); if (S.mode==="demo") { dropPending(id); setTimeout(()=>{ const c=S.channels.find(x=>x.id===cid); if (c) { const patch={}; (c.members||[]).filter(u=>u!==S.me).forEach(u=>{ patch["r_"+u]=sent.at; patch["d_"+u]=sent.at; }); demo.update("channels/"+cid, patch); } }, 2600); } }
+  try { const sent=await sendTextTo(cid, text, extra, id); const pm=S.pend.find(p=>p.id===id); if (pm && SB) { pm.pending=false; scheduleRender(); } if (asTask) quickTask([sent], {cid}); if (S.mode==="demo") { dropPending(id); setTimeout(()=>{ const c=S.channels.find(x=>x.id===cid); if (c) { const patch={}; (c.members||[]).filter(u=>u!==S.me).forEach(u=>{ patch["r_"+u]=sent.at; patch["d_"+u]=sent.at; }); demo.update("channels/"+cid, patch); } }, 2600); } }
   catch { dropPending(id); const t=$("#composer"); if (t && !t.value) { t.value=text; t.dispatchEvent(new Event("input",{bubbles:true})); } }
 }
 // Task numbers come from the server. One number is fetched ahead of time, so a new task appears instantly.
-const PEND_TASKS=new Map(); let NUM_VAL=null, NUM_BUSY=false;
+const PEND_TASKS=new Map(); let NUM_VAL=null, NUM_BUSY=false; let EDIT_SEED=null;
 function primeNum(){ if (NUM_VAL!=null || NUM_BUSY || !(S.mode==="live" && SB)) return; NUM_BUSY=true; nextNum().then(n=>{ NUM_VAL=n; }).catch(()=>{}).finally(()=>{ NUM_BUSY=false; }); }
 function takeNum(){ const n=NUM_VAL; NUM_VAL=null; primeNum(); return n; }
 const guessNum = () => Math.max(0, ...S.tasks.map(t=>+t.num||0))+1;
@@ -317,18 +327,26 @@ async function saveTask(){
     const {num:_n, ...rest}=d;
     saveTaskFast(id, {...rest, team:(curTeam()||{}).id||"", title:d.title.trim(), createdBy:S.me, at:now(), log:[{at:now(), by:S.me, what:"created"}]}, ()=>{
       for (const f of (d.files||[]).filter(f=>f.kind==="voice" && f.by===S.me)) for (let i=0;i<(f.voice&&f.voice.parts||0);i++) store.update(`voice/${f.voice.id}/parts/${i}`, {task:id}).catch(()=>{});
-      if (d.fromMsg && d.channel) guarded(store.update(`channels/${d.channel}/messages/${d.fromMsg}`, {taskId:id})).catch(()=>{});
+      if (d.fromMsg && d.channel) store.update(`channels/${d.channel}/messages/${d.fromMsg}`, {taskId:id}).catch(()=>{}); // the message may already be off the server: the task itself was saved
     });
     if (d.fromMsg && d.channel) S.justTied=d.fromMsg;
     toast("Task created");
   } else {
     const prev = S.tasks.find(t=>t.id===S.openTask)||{};
-    const changes=[]; if (prev.status!==d.status) changes.push("moved to "+stName(d.status)); if (prev.assignee!==d.assignee) changes.push(d.assignee? "assigned "+nameOf(d.assignee): "unassigned");
+    const base0=S.taskBase||prev; // what you changed is measured from when you opened the task, not from a teammate's later edit
+    const changes=[]; if (base0.status!==d.status) changes.push("moved to "+stName(d.status)); if ((base0.assignee||"")!==(d.assignee||"")) changes.push(d.assignee? "assigned "+nameOf(d.assignee): "unassigned");
     const log=[...(prev.log||[])]; if (changes.length) log.push({at:now(), by:S.me, what:changes.join(", ")}); else log.push({at:now(), by:S.me, what:"edited"});
-    if (prev.thread && d.assignee && d.assignee!==prev.assignee) { const th=S.channels.find(c=>c.id===prev.thread); if (th && !(th.members||[]).includes(d.assignee)) store.update("channels/"+th.id, {members:[...(th.members||[]), d.assignee]}).catch(()=>{}); }
-    await guarded(store.update("tasks/"+S.openTask, {title:d.title.trim(), notes:d.notes, status:d.status, assignee:d.assignee, due:d.due, priority:d.priority, repeat:d.repeat||"", list:d.list||"", subtasks:d.subtasks||[], files:d.files||[], log:log.slice(-20)}));
+    if (prev.thread && d.assignee && d.assignee!==(base0.assignee||"")) { const th=S.channels.find(c=>c.id===prev.thread); if (th && !(th.members||[]).includes(d.assignee)) store.update("channels/"+th.id, {members:[...(th.members||[]), d.assignee]}).catch(()=>{}); }
+    // Send only what changed in the drawer, so a teammate's edit made meanwhile (a ticked subtask, a new file) isn't overwritten.
+    // (subtasks and files are saved the moment they change, so they aren't sent again here)
+    const fields={title:d.title.trim(), notes:d.notes, status:d.status, assignee:d.assignee, due:d.due, priority:d.priority, repeat:d.repeat||"", list:d.list||""};
+    const base=S.taskBase||{}; const patch={};
+    for (const [k,v] of Object.entries(fields)) if (JSON.stringify(v)!==JSON.stringify(k==="title"? (base.title||"").trim() : base[k])) patch[k]=v;
+    patch.log=log.slice(-20);
+    await guarded(store.update("tasks/"+S.openTask, patch));
     toast("Saved");
-    if (prev.status!=="done" && d.status==="done") afterDone({...prev, title:d.title.trim(), notes:d.notes, assignee:d.assignee, due:d.due, priority:d.priority, repeat:d.repeat||"", subtasks:d.subtasks||[]});
+    if (d.status!=="done") REPEATED.delete(S.openTask);
+    if (d.status==="done" && base0.status!=="done" && prev.status!=="done") afterDone({...prev, id:S.openTask, title:d.title.trim(), notes:d.notes, assignee:d.assignee, due:d.due, priority:d.priority, repeat:d.repeat||"", subtasks:d.subtasks||[]});
   }
   S.openTask=null; S.draftTask=null; render();
 }
@@ -336,21 +354,32 @@ async function moveTask(id, status){
   const t=S.tasks.find(x=>x.id===id); if (!t || t.status===status) return;
   const log=[...(t.log||[]), {at:now(), by:S.me, what:"moved to "+stName(status)}].slice(-20);
   await guarded(store.update("tasks/"+id, {status, log}));
-  if (status==="done") { toast("CN-"+t.num+" marked done"); afterDone(t); }
+  if (status!=="done") REPEATED.delete(id); // reopened: finishing it again may repeat again
+  // With the task open, use what's in the drawer (a repeat just set there counts).
+  const d=(S.openTask===id && S.draftTask)? S.draftTask : null;
+  if (status==="done") { toast("CN-"+t.num+" marked done"); afterDone(d? {...t, title:(d.title||t.title).trim(), notes:d.notes, assignee:d.assignee, due:d.due, priority:d.priority, repeat:d.repeat||"", subtasks:d.subtasks||[]} : t); }
   if (S.openTask===id && S.draftTask) S.draftTask.status=status;
 }
 async function deleteTask(id){
   const t=S.tasks.find(x=>x.id===id); S.openTask=null; S.draftTask=null;
   await guarded(store.del("tasks/"+id));
-  if (t && t.fromMsg && t.channel) guarded(store.update(`channels/${t.channel}/messages/${t.fromMsg}`, {taskId:null})).catch(()=>{});
+  if (t && t.fromMsg && t.channel) store.update(`channels/${t.channel}/messages/${t.fromMsg}`, {taskId:null}).catch(()=>{});
   toast("Task deleted"); render();
 }
 async function toggleReact(m, e){
-  const r = {...(m.reactions||{})}; const arr = new Set(r[e]||[]);
-  if (arr.has(S.me)) arr.delete(S.me); else { arr.add(S.me); const u=ls.get("emojiUse",{}); u[e]=(u[e]||0)+1; ls.set("emojiUse",u); } r[e]=[...arr]; if (!r[e].length) delete r[e];
-  S.emojiFor=null; S.actFor=null; S.emojiMore=false; render(true); await guarded(store.update(`channels/${S.active}/messages/${m.id}`, {reactions:r}));
+  const r = {...(m.reactions||{})}; const arr = new Set(r[e]||[]); const on=!arr.has(S.me);
+  if (!on) arr.delete(S.me); else { arr.add(S.me); const u=ls.get("emojiUse",{}); u[e]=(u[e]||0)+1; ls.set("emojiUse",u); } r[e]=[...arr]; if (!r[e].length) delete r[e];
+  const path=`channels/${S.active}/messages/${m.id}`;
+  S.emojiFor=null; S.actFor=null; S.emojiMore=false; render(true);
+  // Live: the server adds/removes only your reaction, so two people reacting at once never overwrite each other.
+  if (SB && S.mode==="live") { await guarded((async()=>{ const {data:n, error}=await SB.rpc("toggle_reaction", {p_path:path, p_emoji:e, p_on:on}); if (error) throw sbErr(error); if (n===0) throw {code:"gone", message:"This message is no longer available."}; })()); }
+  else await guarded(store.update(path, {reactions:r}));
 }
-async function deleteMsg(m){ S.actFor=null; await guarded(store.update(`channels/${S.active}/messages/${m.id}`, {text:"", deleted:true, reactions:{}})); }
+// "Delete for everyone" removes the content itself, not just the text: encrypted copies, photos, voice and the chat-list preview.
+async function deleteMsg(m){ S.actFor=null; const cid=S.active;
+  await guarded(store.update(`channels/${cid}/messages/${m.id}`, {text:"", deleted:true, reactions:{}, enc:null, penc:null, payload:null, voice:null, kind:null, items:null, mentions:null, statusQuote:null}));
+  if (m.voice && m.voice.id) for (let i=0;i<(m.voice.parts||0);i++) store.del(`voice/${m.voice.id}/parts/${i}`).catch(()=>{});
+  const c=S.channels.find(x=>x.id===cid); if (c && c.last && c.last.at===m.at) store.update(`channels/${cid}`, {last:{by:c.last.by, at:c.last.at, text:"", deleted:true}}).catch(()=>{}); }
 async function createChannel(name, members, kind="group", icon=""){
   let id;
   if (kind==="dm") { id = "dm-"+[...members].sort().join("-").replace(/[^A-Za-z0-9_\-.~:@+]/g,""); const ex=S.channels.find(c=>c.id===id); if (ex){ selectChannel(id); return; } }
@@ -385,7 +414,7 @@ function selectChannel(id){ noteUnreadFrom(id); S.cfKeep=id; const wasIn=S.inThr
   const show=()=>navGo("fwd", ()=>{ NAV_HOLD=0; render(); });
   if (S.msgs.length || !S._lm) show(); else Promise.race([S._lm, new Promise(r=>setTimeout(r,160))]).then(show);
 }
-function goBackToList(){ UNREAD_MARK=null; S.cfKeep=null; holdForNav(); navGo("back", ()=>{ NAV_HOLD=0; S.inThread=false; render(); }); }
+function goBackToList(){ if (REC && !REC.cb) stopRec(true); /* leaving the chat never leaves the microphone on */ UNREAD_MARK=null; S.cfKeep=null; holdForNav(); navGo("back", ()=>{ NAV_HOLD=0; S.inThread=false; render(); }); }
 // Every button gives a small "press" — it dips when touched and springs back when released.
 (function pressFeedback(){
   const SEL="button, a, [role=button], label.td2chip, .lineitem, .card, .contact, .srow.pick, .srow.pick1, .apick";
@@ -441,7 +470,8 @@ async function startRec(cb, opts={}){
   if (typeof cb!=="function") cb=null;
   if (!S.canWrite || REC || (!cb && !S.active)) return;
   // Show the recording screen the moment the mic is pressed; the microphone itself wakes up a split second later.
-  REC = {pending:true, t0:now(), levels:[], chunks:[], cancel:false, cb, hold:!!opts.hold, cid:S.active};
+  REC = {pending:true, t0:now(), levels:[], chunks:[], cancel:false, cb, hold:!!opts.hold, cid:S.active, replyTo: cb? null : S.replyTo};
+  const mine=REC;   // this recording (another can start if this one is cancelled while the mic wakes up)
   S.recFor = cb? "task" : "chat"; S.rec=true;
   if (REC.hold) holdUI(true); else render(true);
   REC.timer = setInterval(()=>{ const el=$("#recTime"); if (el && REC) el.textContent=fmtDur(recSecs()); }, 250);
@@ -451,9 +481,9 @@ async function startRec(cb, opts={}){
   try { if (!PLAYER.paused) PLAYER.pause(); } catch {}
   try { if (AC && AC.state==="running") await AC.suspend(); } catch {}
   try { if (!navigator.mediaDevices || !window.MediaRecorder) throw 0; stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}}); }
-  catch { clearInterval(REC&&REC.timer); REC=null; S.rec=false; holdUI(false); render(true); openVoiceFallback(cb); return; }
+  catch (e) { if (REC!==mine) return; clearInterval(REC&&REC.timer); REC=null; S.rec=false; holdUI(false); render(true); openVoiceFallback(cb, e && (e.name==="NotAllowedError" || e.name==="SecurityError")); return; }
   const early=REC;
-  if (!early || early.abort) { stream.getTracks().forEach(t=>t.stop()); return; }
+  if (!early || early!==mine || early.abort) { stream.getTracks().forEach(t=>t.stop()); return; }   // cancelled meanwhile: turn this microphone off
   clearInterval(early.timer);
   const mime = pickMime(); let mr;
   // the sound meter gets its own audio engine, made after the mic is on, so it never competes with the recorder
@@ -476,7 +506,8 @@ async function startRec(cb, opts={}){
     const peaks=flat? ((await peaksFromBlob(blob)).peaks||live) : live;
     if (r.draft && !r.cb) { S.vdraft={cid:r.cid, blob, dur, peaks, url:URL.createObjectURL(blob)}; render(true); setTimeout(()=>{ const c=$("#composer"); if (c) c.focus(); }); return; }
     render(true);
-    (r.cb||sendVoice)(blob, dur, peaks);
+    if (r.cb) r.cb(blob, dur, peaks);
+    else { sendVoice(blob, dur, peaks, r.cid, r.replyTo? {replyTo:r.replyTo} : {}); if (r.replyTo && S.replyTo===r.replyTo) { S.replyTo=null; render(true); } }   // to the chat it was recorded in, as a reply if it was one
   };
   mr.start(250); S.rec=true;
   if (!cb) { sendAct("recording"); REC.act=setInterval(()=>sendAct("recording", REC&&REC.cid), 2500); }
@@ -673,7 +704,7 @@ async function sendVoice(blob, dur, peaks, target, vextra={}, caption=""){
     await guarded(store.set(`channels/${cid}/messages/${mid}`, msg));
     if (S.mode==="demo") dropPending(mid); else { const pm=S.pend.find(p=>p.id===mid); if (pm) { pm.pending=false; scheduleRender(); } }
     guarded(store.update(`channels/${cid}`, {last: venv? {enc:venv, text:"", kind:"voice", by:S.me, at:msg.at} : {text:caption, kind:"voice", by:S.me, at:msg.at}})).catch(()=>{});
-    if (S.asTask && !target) { S.asTask=false; quickTask([{id:mid, ...msg}]); }
+    if (S.asTask && !target) { S.asTask=false; quickTask([{id:mid, ...msg}], {cid}); }
     scrollDown=true; scheduleRender();
   } catch(e) { dropPending(mid); if (!e || !e.code) toast("The voice note didn't send. Try again."); }
 }
@@ -697,45 +728,70 @@ async function togglePlay(m){
   try { await PLAYER.play(); } catch { toast("Tap play again to listen."); }
   syncPlayer();
 }
+// ---- voice notes: one slim pill — play/pause, a waveform that fills as it plays, the time, and a speed chip once started ----
+const VSTARTED=new Set(); let VRAF=0;
+function voiceFrac(el){ const me=el.dataset.mid===playing; const dur=(me && isFinite(PLAYER.duration) && PLAYER.duration) || +el.dataset.dur || 0; return {me, dur, frac: me && dur? Math.min(1, PLAYER.currentTime/dur) : 0}; }
+// smooth progress while playing (timeupdate only fires a few times a second)
+function voiceTick(){
+  cancelAnimationFrame(VRAF); if (!playing || PLAYER.paused) return;
+  document.querySelectorAll(".voice").forEach(el=>{ if (el.dataset.mid!==playing) return; const f=voiceFrac(el); el.style.setProperty("--p", f.frac.toFixed(4)); const d=el.querySelector(".vdur"); const t=fmtDur(PLAYER.currentTime); if (d && d.textContent!==t) d.textContent=t; });
+  VRAF=requestAnimationFrame(voiceTick);
+}
 function syncPlayer(loading){
   document.querySelectorAll(".voice").forEach(el=>{
-    const me = el.dataset.mid===playing; const btn=el.querySelector(".vplay");
-    btn.replaceChildren(svg(me && !PLAYER.paused ? IC.pause : IC.play)); btn.classList.toggle("loading", !!(me&&loading));
-    const dur = (me && isFinite(PLAYER.duration) && PLAYER.duration) || +el.dataset.dur || 0;
-    const frac = me && dur ? PLAYER.currentTime/dur : 0;
-    el.querySelectorAll(".vbars i").forEach((b,i,all)=>b.classList.toggle("on", i/all.length < frac));
-    const vb=el.querySelector(".vbars"); if (vb) vb.style.setProperty("--p", String(frac));
-    el.classList.toggle("playing", !!(me && (!PLAYER.paused || PLAYER.currentTime>0)));
-    el.querySelector(".vdur").textContent = fmtDur(me && PLAYER.currentTime>0 ? PLAYER.currentTime : dur);
+    const {me, dur, frac}=voiceFrac(el); const on=me && !PLAYER.paused; const btn=el.querySelector(".vplay");
+    if (btn) { btn.classList.toggle("loading", !!(me&&loading)); btn.setAttribute("aria-label", on? "Pause voice note" : "Play voice note"); }
+    el.classList.toggle("isplay", on);
+    el.style.setProperty("--p", frac.toFixed(4));
+    const started = me && (on || PLAYER.currentTime>0); if (started) VSTARTED.add(el.dataset.mid);
+    el.classList.toggle("playing", started); el.classList.toggle("started", VSTARTED.has(el.dataset.mid));
+    const d=el.querySelector(".vdur"); if (d) d.textContent = fmtDur(me && PLAYER.currentTime>0 ? PLAYER.currentTime : dur);
+    const vb=el.querySelector(".vbars"); if (vb) vb.setAttribute("aria-valuenow", String(Math.round(me? PLAYER.currentTime : 0)));
     const sp=el.querySelector(".vspeed"); if (sp) sp.textContent=(S.speed||1)+"×";
   });
+  voiceTick();
 }
-PLAYER.addEventListener("timeupdate", ()=>syncPlayer()); PLAYER.addEventListener("pause", ()=>syncPlayer());
+PLAYER.addEventListener("timeupdate", ()=>syncPlayer()); PLAYER.addEventListener("pause", ()=>syncPlayer()); PLAYER.addEventListener("play", ()=>syncPlayer());
 PLAYER.addEventListener("ended", ()=>{ playing=null; syncPlayer(); });
+// A note without a stored waveform still gets the same shape every time (seeded from its id), so it never jumps on a redraw.
+function seedWave(id, n){ let x=2166136261; for (const ch of String(id||"v")) x=Math.imul(x ^ ch.charCodeAt(0), 16777619)>>>0;
+  const r=()=>{ x^=x<<13; x>>>=0; x^=x>>>17; x^=x<<5; x>>>=0; return x/4294967296; }; let prev=.45;
+  return Array.from({length:n},()=>{ prev=Math.max(.15, Math.min(1, prev*.45 + r()*.75)); return prev; }); }
+const VBARS=30;
+const VPLAY_SVG='<path d="M8.2 5.3c0-1 1.1-1.6 1.9-1.1l9.2 6.2c.8.5.8 1.7 0 2.2l-9.2 6.2c-.8.5-1.9-.1-1.9-1.1z" fill="currentColor" stroke="none"/>';
+const VPAUSE_SVG='<rect x="5.8" y="4.8" width="4.6" height="14.4" rx="1.6" fill="currentColor" stroke="none"/><rect x="13.6" y="4.8" width="4.6" height="14.4" rx="1.6" fill="currentColor" stroke="none"/>';
 function renderVoice(m){
-  const v=m.voice; const el=h("div",{class:"voice", "data-mid":m.id, "data-dur":v.dur||0, onclick:e=>e.stopPropagation()});
-  el.append(h("button",{class:"vplay", "aria-label":"Play voice note", onclick:()=>togglePlay(m)}, svg(IC.play)));
-  // Waveform: always 30 bars so every note looks even; a dot shows where you are.
-  const src=v.peaks&&v.peaks.length? v.peaks : Array.from({length:30},(_,i)=>.25+.2*Math.abs(Math.sin(i*1.3)));
-  const N=40, pk=Array.from({length:N},(_,i)=>{ const a=Math.floor(i*src.length/N), b=Math.max(a+1, Math.floor((i+1)*src.length/N)); let mx=0; for (let j=a;j<b;j++) mx=Math.max(mx, src[j]||0); return mx; });
+  const v=m.voice, dur=v.dur||0; const el=h("div",{class:"voice", "data-mid":m.id, "data-dur":dur, style:"--p:0", onclick:e=>e.stopPropagation()});
+  el.append(h("button",{class:"vplay", "aria-label":"Play voice note", onclick:()=>togglePlay(m)}, h("span",{class:"vpi vpi-play"}, svg(VPLAY_SVG)), h("span",{class:"vpi vpi-pause"}, svg(VPAUSE_SVG))));
+  // Waveform: the note's own levels (or a steady stand-in), squeezed into the same number of thin bars for every note
+  const src=v.peaks&&v.peaks.length? v.peaks : seedWave(m.id, VBARS);
+  const pk=Array.from({length:VBARS},(_,i)=>{ const a=Math.floor(i*src.length/VBARS), b=Math.max(a+1, Math.floor((i+1)*src.length/VBARS)); let mx=0; for (let j=a;j<b;j++) mx=Math.max(mx, src[j]||0); return mx; });
   const top=Math.max(.05, ...pk);
-  const bars=h("div",{class:"vbars", onclick:e=>{ if (playing!==m.id || !isFinite(PLAYER.duration)) return; const r=e.currentTarget.getBoundingClientRect(); PLAYER.currentTime=PLAYER.duration*Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)); }});
-  pk.forEach(p=>bars.append(h("i",{style:`height:${Math.round(10+Math.pow(p/top,1.15)*90)}%`})));
-  bars.append(h("b",{class:"vknob"}));
-  el.append(h("div",{class:"vmid"}, bars, h("div",{class:"vmeta"}, h("span",{class:"vdur"}, fmtDur(v.dur)))));
-  // Right side: who recorded it (with a little mic), or the speed button while it plays — like WhatsApp.
+  const row=cls=>h("div",{class:"vwv "+cls, "aria-hidden":"true"}, pk.map(p=>h("i",{style:`height:${Math.round(16+Math.pow(p/top,1.1)*84)}%`})));
+  // tap or drag on the waveform to jump around in the note (starts it if it isn't playing yet)
+  const seekTo=(bars, x)=>{ const r=bars.getBoundingClientRect(); const f=Math.min(1,Math.max(0,(x-r.left)/r.width)); if (playing===m.id && isFinite(PLAYER.duration)) { PLAYER.currentTime=PLAYER.duration*f; el.style.setProperty("--p", f.toFixed(4)); syncPlayer(); } return f; };
+  const bars=h("div",{class:"vbars", role:"slider", tabindex:"0", "aria-label":"Voice note position", "aria-valuemin":"0", "aria-valuemax":String(Math.round(dur)), "aria-valuenow":"0",
+    onkeydown:e=>{ if (playing!==m.id || !isFinite(PLAYER.duration)) return; if (e.key==="ArrowRight") { PLAYER.currentTime=Math.min(PLAYER.duration, PLAYER.currentTime+5); e.preventDefault(); } if (e.key==="ArrowLeft") { PLAYER.currentTime=Math.max(0, PLAYER.currentTime-5); e.preventDefault(); } },
+    onpointerdown:async e=>{ if (e.button>0) return; const b=e.currentTarget; try { b.setPointerCapture(e.pointerId); } catch {} b._drag=true;
+      if (playing!==m.id) { const f=seekTo(b, e.clientX); await togglePlay(m); if (playing===m.id && isFinite(PLAYER.duration)) { PLAYER.currentTime=PLAYER.duration*f; syncPlayer(); } } else seekTo(b, e.clientX); },
+    onpointermove:e=>{ if (e.currentTarget._drag) seekTo(e.currentTarget, e.clientX); },
+    onpointerup:e=>{ e.currentTarget._drag=false; }, onpointercancel:e=>{ e.currentTarget._drag=false; }},
+    row("vwv-bg"), row("vwv-fg"), h("b",{class:"vknob"}));
+  el.append(h("div",{class:"vmid"}, bars), h("div",{class:"vmeta"}, h("span",{class:"vdur"}, fmtDur(dur))));
+  // Right side: who recorded it (with a little mic); once it has been played, the speed button takes its place — like WhatsApp.
   el.append(h("div",{class:"vside"},
     h("span",{class:"vwho"}, avatar(m.by||m.voice.by||"", "vav"), h("span",{class:"vmic"}, svg(ICF.micf||'<rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>'))),
     h("button",{class:"vspeed", "aria-label":"Playback speed", onclick:()=>{ S.speed = S.speed===1.5?2 : S.speed===2?1 : 1.5; PLAYER.playbackRate=S.speed; syncPlayer(); }}, (S.speed||1)+"×")));
+  if (VSTARTED.has(m.id)) el.classList.add("started");
   return el;
 }
-function openVoiceFallback(cb){
+function openVoiceFallback(cb, denied){
   const scrim=h("div",{class:"scrim", onclick:e=>{ if (e.target===scrim) scrim.remove(); }});
   const input=h("input",{type:"file", accept:"audio/*", capture:"", hidden:true, onchange:async e=>{ const f=e.target.files&&e.target.files[0]; scrim.remove(); if (!f) return; const {peaks,dur}=await peaksFromBlob(f); (cb||sendVoice)(f, dur, peaks); }});
   scrim.append(h("div",{class:"modal", role:"dialog", "aria-label":"Send a voice note"},
     h("div",{class:"bigmic"}, svg(IC.mic)),
-    h("h3",{},"Microphone isn't available here"),
-    h("p",{class:"note",style:"margin:0"},"This view doesn't allow live recording. You can send a recording you made instead: on iPhone use Voice Memos and save it to Files, on Android use your recorder app."),
+    h("h3",{}, denied? "Microphone is turned off for Task Message" : "Microphone isn't available here"),
+    h("p",{class:"note",style:"margin:0"}, denied? (NATIVE && PLAT==="android"? "To record voice notes, open your phone's Settings → Apps → Task Message → Permissions → Microphone → Allow. Or send a recording you made:" : NATIVE? "To record voice notes, open iPhone Settings → Task Message → Microphone. Or send a recording you made:" : "Allow the microphone for this site in your browser's settings. Or send a recording you made:") : "This view doesn't allow live recording. You can send a recording you made instead: on iPhone use Voice Memos and save it to Files, on Android use your recorder app."),
     input,
     h("div",{style:"display:flex;gap:8px;justify-content:flex-end"}, h("button",{class:"ghost", onclick:()=>scrim.remove()},"Cancel"), h("button",{class:"primary", onclick:()=>input.click()}, svg(IC.upload), "Choose recording"))
   ));
@@ -952,7 +1008,7 @@ async function replyToStatus(id, st){
 
 // ---------- calls ----------
 const RING_MS=45000;
-const callUrl = c => `https://meet.jit.si/Concept-${c.room}#config.prejoinConfig.enabled=false&config.startWithVideoMuted=${c.kind!=="video"}&userInfo.displayName=%22${encodeURIComponent(nameOf(S.me)==="You"? ((S.people[S.me]||{}).name||"Task Message user") : nameOf(S.me))}%22`;
+const callUrl = c => `https://meet.jit.si/Concept-${c.room}#config.prejoinConfig.enabled=false&config.disableDeepLinking=true&config.startWithVideoMuted=${c.kind!=="video"}&userInfo.displayName=%22${encodeURIComponent(nameOf(S.me)==="You"? ((S.people[S.me]||{}).name||"Task Message user") : nameOf(S.me))}%22`;
 let ringing=null, ringTimer=null, ringAudio=null;
 async function startCall(c, kind){
   if (!S.canWrite) return;
@@ -1042,17 +1098,34 @@ async function savePhone(v){ v=v.trim(); if (v && !/^[+\d][\d\s().-]{5,}$/.test(
 const ACCENTS=[["Blue","#0A6CFF"],["Purple","#7B4DFF"],["Green","#12A150"],["Pink","#E0457B"],["Orange","#F07A12"],["Teal","#0E8F9C"],["Graphite","#4A4A52"]];
 function applyPrefs(){
   const r=document.documentElement; const p=S.prefs;
+  // a theme of the person's own (My theme, look.js) is on: it sets Light/Dark and the colors itself
+  if (window.Look && Look.active()) { Look.reapply(); return; }
   if (p.theme==="light"||p.theme==="dark") r.setAttribute("data-theme", p.theme); else r.removeAttribute("data-theme");
   if (p.accent) { r.style.setProperty("--cobalt", `color-mix(in srgb, ${p.accent} 86%, var(--ink))`); r.style.setProperty("--cobalt-soft", `color-mix(in srgb, ${p.accent} 15%, var(--surface))`); r.style.setProperty("--knot", `color-mix(in srgb, ${p.accent} 86%, var(--ink))`); r.style.setProperty("--knot-soft", `color-mix(in srgb, ${p.accent} 15%, var(--surface))`); }
   else ["--cobalt","--cobalt-soft","--knot","--knot-soft"].forEach(k=>r.style.removeProperty(k));
+  try { applyBars(); } catch {}
 }
+// Settings → Appearance → My theme (look.js): opens the theme studio. A "New" tag shows until it has been opened once.
+function myThemeRow(){
+  const seen=ls.get("look.seen", false), name=Look.name();
+  return h("button",{class:"srow pick", onclick:()=>{ ls.set("look.seen", true); Look.open(); }},
+    h("span",{class:"sic", style:"background:linear-gradient(135deg,#7c3aed,#db2777 55%,#f59e0b)", html:Look.icon.replace("<svg ", '<svg class="i" ')}),
+    h("span",{class:"stx"}, h("b",{}, "My theme", seen? "" : h("span",{class:"newtag"}, "New")), h("span",{}, "Colors, fonts, shapes and backgrounds")),
+    name? h("span",{class:"sval"}, name) : "", svg(IC.arrow));
+}
+// Phone status bar and gesture bar: light icons on a dark app, dark icons on a light app — following the
+// app's own Light/Dark setting rather than only the phone's.
+function appIsDark(){ if (window.Look && Look.active()) return Look.isDark(); const t=S.prefs && S.prefs.theme; return t==="dark" || (t!=="light" && matchMedia("(prefers-color-scheme: dark)").matches); }
+function applyBars(){ const sb=NP("SystemBars"); if (!sb || !sb.setStyle) return; Promise.resolve(sb.setStyle({style: appIsDark()? "DARK" : "LIGHT"})).catch(()=>{}); }
 function setPref(k,v){ S.prefs={...S.prefs,[k]:v}; ls.set("prefs",S.prefs); applyPrefs(); render(); }
 const profBtn = () => S.me? h("button",{class:"profbtn", title:"Profile and settings", "aria-label":"Profile and settings", onclick:()=>openSettings()}, avatar(S.me)) : "";
 function openSettings(){ S.view="settings"; S.openTask=null; S.newFlow=null; ls.set("view","settings"); render(); }
 const toprow = (title, ...extras) => h("div",{class:"toprow"}, h("h1",{class:"h1"},title), h("span",{class:"grow"}), ...extras, profBtn());
 async function loadPins(){
-  if (DB) { store.sub("data/users/"+S.me, rows=>{ const d=rows.find(r=>r.id==="prefs")||{}; S.pins=d.pins||[]; S.blocked=d.blocked||[]; setStages(d.stages); S.nt={tone:d.tone||"note", groupTone:d.groupTone||"chime", tones:d.tones||{}, mute:d.mute||{}, cleared:d.cleared||{}, unr:d.unr||[], arch:d.arch||[], tl:d.tl||[]}; scheduleRender(); }); }
-  else { S.pins = ls.get("pins", ["launch"]); S.blocked=ls.get("blocked", []); setStages(ls.get("stages", null)); }
+  // My theme (look.js): this person's own look, from this device at once and from their settings record
+  if (window.Look) Look.bind(S.me, !!DB, {applyPrefs, applyBars, queueEdges, render:()=>scheduleRender(), save:(path,data)=>store.set(path,data)});
+  if (DB) { store.sub("data/users/"+S.me, rows=>{ if (window.Look) Look.fromCloud(rows.find(r=>r.id==="look")); const d=rows.find(r=>r.id==="prefs")||{}; S.pins=d.pins||[]; S.blocked=d.blocked||[]; MY_STAGES=d.stages||null; PREFS_LOADED=true; applyStages(); S.nt={tone:d.tone||"note", groupTone:d.groupTone||"chime", tones:d.tones||{}, mute:d.mute||{}, cleared:d.cleared||{}, unr:d.unr||[], arch:d.arch||[], tl:d.tl||[]}; scheduleRender(); }); }
+  else { S.pins = ls.get("pins", ["launch"]); S.blocked=ls.get("blocked", []); MY_STAGES=ls.get("stages", null); applyStages(); }
 }
 async function togglePin(cid){
   let pins=[...S.pins];
@@ -1165,13 +1238,14 @@ function renderSettings(){
     visRow(ICF.info, "About", "about"),
     row(TICK2, "Read receipts", toggle("readReceipts", true), "If you turn this off, you won't send or see blue ticks"),
     row(ICX.eye, "Last seen and online", toggle("lastSeen", true), "If you turn this off, you won't see other people's either"),
-    row(ICF.lock, "End-to-end encryption", h("span",{class:"sval mono", id:"fp"}, SET_CACHE.fp || (E2E.ready? "On" : "Off")))));
+    row(ICF.lock, "Message encryption", h("span",{class:"sval mono", id:"fp"}, SET_CACHE.fp || (E2E.ready? "On" : "Off")))));
   // these two values arrive a moment later; they're remembered so the next redraw shows them straight away (no jumping)
   fingerprint().then(f=>{ if (!f || f===SET_CACHE.fp) return; SET_CACHE.fp=f; const el=$("#fp"); if (el) el.textContent=f; }).catch(()=>{});
   appUsage().then(b=>{ const t=b? fmtSize(b) : ""; if (!t || t===SET_CACHE.store) return; SET_CACHE.store=t; const el=$("#s-store"); if (el) el.textContent=t; }).catch(()=>{});
   w.append(...group("Appearance",
-    row(ICF.moon, "Theme", h("div",{class:"segmini", role:"group", "aria-label":"Theme"}, [["system","Auto"],["light","Light"],["dark","Dark"]].map(([v,l])=>h("button",{"aria-pressed":String((p.theme||"system")===v), onclick:()=>setPref("theme",v)}, l)))),
-    row(ICF.drop, "Accent color", h("div",{class:"swatches"}, ACCENTS.map(([n,c])=>h("button",{class:"sw"+((p.accent||"#0A6CFF")===c?" on":""), style:`--sw:${c}`, title:n, "aria-label":n+" accent", onclick:()=>setPref("accent", c==="#0A6CFF"? "" : c)}))))));
+    ...(window.Look? [myThemeRow()] : []),
+    row(ICF.moon, "Theme", h("div",{class:"segmini", role:"group", "aria-label":"Theme"}, [["system","Auto"],["light","Light"],["dark","Dark"]].map(([v,l])=>h("button",{"aria-pressed":String((p.theme||"system")===v), onclick:()=>setPref("theme",v)}, l))), window.Look && Look.active()? "My theme decides this while it's on" : ""),
+    row(ICF.drop, "Accent color", h("div",{class:"swatches"}, ACCENTS.map(([n,c])=>h("button",{class:"sw"+((p.accent||"#0A6CFF")===c?" on":""), style:`--sw:${c}`, title:n, "aria-label":n+" accent", onclick:()=>setPref("accent", c==="#0A6CFF"? "" : c)}))), window.Look && Look.active()? "My theme decides this while it's on" : "")));
   w.append(...group("Chats",
     row(ICF.image, "Chat wallpaper", h("button",{class:"iconbtn", title:"Change wallpaper", "aria-label":"Change wallpaper", onclick:openWallpaper}, svg(IC.arrow)), wpMode()==="photo"? "Your photo" : wpMode()==="plain"? "Plain" : "Tools"),
     h("button",{class:"srow pick", onclick:openBackup}, h("span",{class:"sic"}, svg(ICF.lock)), h("span",{class:"stx"}, h("b",{},"Chat backup"), h("span",{}, NATIVE? (PLAT==="android"? "With your Google backup" : "With your iCloud Backup") : "Save your chats to a file")), h("span",{class:"sval"}, (S.prefs.backup||{}).last? fmtShort(S.prefs.backup.last) : "Never"), svg(IC.arrow)),
@@ -1189,7 +1263,7 @@ function renderSettings(){
   const nMuted=S.channels.filter(c=>mutedId(c.id)).length, nCustom=Object.keys(S.nt.tones||{}).length;
   const pickRow=(icon, title, val, fn, sub)=>h("button",{class:"srow pick", onclick:fn}, h("span",{class:"sic"}, svg(icon)), h("span",{class:"stx"}, h("b",{},title), sub? h("span",{},sub):""), h("span",{class:"sval"}, val), svg(IC.arrow));
   w.append(...group("Notifications",
-    NATIVE? row(ICF.bell, "Notifications", h("span",{class:"sval"}, S.pushState==="on"? "On" : S.pushState==="off"? "Off" : "…"), S.pushState==="off"? "Turn on in your phone's Settings → Task Message" : "") : "",
+    NATIVE? row(ICF.bell, "Notifications", h("span",{class:"sval"}, S.pushState==="on"? "On" : S.pushState==="off"? "Off" : S.pushState==="na"? "Not available" : "…"), S.pushState==="off"? (PLAT==="android"? "Turn on in your phone's Settings → Apps → Task Message → Notifications" : "Turn on in your phone's Settings → Task Message") : S.pushState==="na"? "This version can't notify you while the app is closed." : "") : "",
     pickRow(ICF.music, "Message tone", toneName(S.nt.tone), ()=>openTonePicker({title:"Message tone", value:S.nt.tone, onPick:v=>{ S.nt.tone=v; saveNt(); render(); }}), "Private chats"),
     pickRow(ICF.music, "Group tone", toneName(S.nt.groupTone), ()=>openTonePicker({title:"Group tone", value:S.nt.groupTone, onPick:v=>{ S.nt.groupTone=v; saveNt(); render(); }}), "Groups and task conversations"),
     row(ICF.speaker, "In-app sounds", toggle("inAppSound", true), "Play the tone while Task Message is open"),
@@ -1299,18 +1373,34 @@ function setStages(arr){
   a=[a.find(s=>s.id==="todo"), ...a.filter(s=>s.id!=="todo"&&s.id!=="done"), a.find(s=>s.id==="done")];
   STATUSES.splice(0, STATUSES.length, ...a);
 }
-async function savePrefsDoc(){
-  const n=S.nt; const doc={pins:S.pins, blocked:S.blocked||[], stages:STATUSES.map(s=>({id:s.id,name:s.name,c:s.c})), tone:n.tone, groupTone:n.groupTone, tones:n.tones||{}, mute:n.mute||{}, cleared:n.cleared||{}, unr:n.unr||[], arch:n.arch||[], tl:n.tl||[]};
-  if (DB) { try { await store.set("data/users/"+S.me+"/prefs", doc); } catch { toast("Couldn't save. Check your connection."); } }
+// Stages belong to the team when you're in one (everyone on the team sees the same board); otherwise they're yours.
+let MY_STAGES=null, STAGE_SRC="", STAGE_TEAM=null;
+function stageTeam(){ try { return curTeam(); } catch { return null; } }
+// compare stage lists by their values only (the server returns the same list with its keys in another order)
+const stageKey = (team, src) => (team? "t:" : "m:")+JSON.stringify((Array.isArray(src)? src : []).map(s=>s && [s.id, s.name, s.c]));
+let PREFS_LOADED=false;
+function applyStages(){
+  const tm=stageTeam(); const teamOwn=!!(tm && Array.isArray(tm.stages) && tm.stages.length);
+  const src=teamOwn? tm.stages : MY_STAGES; STAGE_TEAM=tm? tm.id : null;
+  const k=stageKey(teamOwn, src); if (k===STAGE_SRC) return; STAGE_SRC=k; setStages(src);
+}
+function saveStages(){
+  const stages=STATUSES.map(s=>({id:s.id,name:s.name,c:s.c})); const tm=stageTeam();
+  if (tm && DB) { STAGE_SRC=stageKey(true, stages); guarded(store.update("teams/"+tm.id, {stages})).catch(()=>{}); return; }
+  MY_STAGES=stages; STAGE_SRC=stageKey(false, stages); savePrefsDoc();
+}
+async function savePrefsDoc(quiet){
+  const n=S.nt; const doc={pins:S.pins, blocked:S.blocked||[], stages:STAGE_TEAM? (MY_STAGES||[]) : STATUSES.map(s=>({id:s.id,name:s.name,c:s.c})), tone:n.tone, groupTone:n.groupTone, tones:n.tones||{}, mute:n.mute||{}, cleared:n.cleared||{}, unr:n.unr||[], arch:n.arch||[], tl:n.tl||[]};
+  if (DB) { if (!PREFS_LOADED) { if (!quiet) toast("Still loading your settings. Try again in a moment."); return; } /* never overwrite saved settings before they have loaded */ try { await store.set("data/users/"+S.me+"/prefs", doc); } catch { toast("Couldn't save. Check your connection."); } }
   else { ls.set("pins", S.pins); ls.set("stages", doc.stages); }
 }
-function addStage(name){ name=name.trim(); if (!name) return; const used=STATUSES.map(s=>s.c); const c=STAGE_COLORS.find(x=>!used.includes(x))||STAGE_COLORS[STATUSES.length%STAGE_COLORS.length]; STATUSES.splice(STATUSES.length-1,0,{id:"s"+uidShort().slice(0,6), name:name.slice(0,24), c}); S.addingStage=false; savePrefsDoc(); render(); }
+function addStage(name){ name=name.trim(); if (!name) return; const used=STATUSES.map(s=>s.c); const c=STAGE_COLORS.find(x=>!used.includes(x))||STAGE_COLORS[STATUSES.length%STAGE_COLORS.length]; STATUSES.splice(STATUSES.length-1,0,{id:"s"+uidShort().slice(0,6), name:name.slice(0,24), c}); S.addingStage=false; saveStages(); render(); }
 // Edit a stage (name, colour, order, delete) in a proper sheet, like the other settings screens.
 function stageMenu(s){
   const locked=s.id==="todo"||s.id==="done";
   let name=s.name, color=s.c;
   const idx=()=>STATUSES.findIndex(z=>z.id===s.id);
-  const apply=()=>{ const v=name.trim(); if (v) s.name=v.slice(0,24); s.c=color; savePrefsDoc(); render(); };
+  const apply=()=>{ const v=name.trim(); if (v) s.name=v.slice(0,24); s.c=color; saveStages(); render(); };
   sheet("Edit stage", (draw, close)=>{ const i=idx(); return [
     h("label",{class:"eplbl"}, "Name"),
     h("input",{class:"inp", id:"stg-name", maxlength:"24", value:name, autocomplete:"off", "aria-label":"Stage name", oninput:e=>name=e.target.value,
@@ -1319,16 +1409,18 @@ function stageMenu(s){
     h("div",{class:"stgsw"}, STAGE_COLORS.map(c=>h("button",{class:"sw"+(color===c?" on":""), style:`--sw:${c}`, "aria-label":"Color", "aria-pressed":String(color===c), onclick:()=>{ color=c; draw(); }}))),
     !locked? h("label",{class:"eplbl"}, "Position") : "",
     !locked? h("div",{class:"stgmove"},
-      h("button",{class:"ghost", disabled:!(i>1), onclick:()=>{ const j=idx(); if (j>1) { STATUSES.splice(j,1); STATUSES.splice(j-1,0,s); savePrefsDoc(); render(); draw(); } }}, svg(IC.back), "Earlier"),
-      h("button",{class:"ghost", disabled:!(i<STATUSES.length-2), onclick:()=>{ const j=idx(); if (j<STATUSES.length-2) { STATUSES.splice(j,1); STATUSES.splice(j+1,0,s); savePrefsDoc(); render(); draw(); } }}, "Later", svg(IC.arrow))) : "",
+      h("button",{class:"ghost", disabled:!(i>1), onclick:()=>{ const j=idx(); if (j>1) { STATUSES.splice(j,1); STATUSES.splice(j-1,0,s); saveStages(); render(); draw(); } }}, svg(IC.back), "Earlier"),
+      h("button",{class:"ghost", disabled:!(i<STATUSES.length-2), onclick:()=>{ const j=idx(); if (j<STATUSES.length-2) { STATUSES.splice(j,1); STATUSES.splice(j+1,0,s); saveStages(); render(); draw(); } }}, "Later", svg(IC.arrow))) : "",
     h("button",{class:"primary wide", onclick:()=>{ apply(); close(); }}, "Save"),
     !locked? h("button",{class:"ghost wide dangertxt", onclick:()=>{ close(); confirmDeleteStage(s); }}, svg(IC.trash), "Delete stage") : ""
   ]; });
 }
 function confirmDeleteStage(s){
-  const n=S.tasks.filter(t=>t.status===s.id && canSeeTask(t)).length;
+  // Only tasks that use this board move: the team's tasks for a team board, your own unteamed tasks otherwise.
+  const inScope = t => t.status===s.id && canSeeTask(t) && (STAGE_TEAM? t.team===STAGE_TEAM : !t.team);
+  const n=S.tasks.filter(inScope).length;
   sheet("Delete "+s.name+"?", (draw, close)=>[h("p",{class:"note", style:"margin:0 4px"}, n? `The ${n} task${n>1?"s":""} in ${s.name} will move to ${STATUSES[0].name}.` : "This stage has no tasks."),
-    h("button",{class:"primary wide danger", onclick:()=>{ close(); for (const t of S.tasks.filter(t=>t.status===s.id && canSeeTask(t))) store.update("tasks/"+t.id,{status:"todo"}).catch(()=>{}); const i=STATUSES.findIndex(z=>z.id===s.id); if (i>=0) STATUSES.splice(i,1); savePrefsDoc(); render(); }}, svg(IC.trash), "Delete stage"),
+    h("button",{class:"primary wide danger", onclick:()=>{ close(); for (const t of S.tasks.filter(inScope)) store.update("tasks/"+t.id,{status:"todo"}).catch(()=>{}); const i=STATUSES.findIndex(z=>z.id===s.id); if (i>=0) STATUSES.splice(i,1); saveStages(); render(); }}, svg(IC.trash), "Delete stage"),
     h("button",{class:"ghost wide", onclick:close}, "Cancel")]);
 }
 // Hold a task card: move it to another stage (phones can't drag cards between columns).
@@ -1348,9 +1440,13 @@ function stagePicker(t, x, y){
 
 // ---------- contacts ----------
 const mutual = id => S.contacts.includes(id) && (S.allContacts[id]||[]).includes(S.me);
-async function setContact(id, on){
+async function setContact(id, on, phone){
+  // saved with a number (from a contact card): the server matches that number and we keep the real account it belongs to
+  if (on && phone) { const real=await lookupPhone(phone).catch(()=>null); if (real && real!==S.me) id=real; }
   const ids = on? [...new Set([...S.contacts, id])] : S.contacts.filter(x=>x!==id);
   S.contacts=ids; S.allContacts[S.me]=ids; render();
+  // saving someone by their number also tells the server you know them, so you can add them to groups and teams
+  if (on && !phone) { const ph=(S.teamDocs[id]||{}).phone; if (ph) lookupPhone(ph).catch(()=>{}); }
   try { await guarded(store.set("contacts/"+S.me, {ids})); toast(on? "Contact saved" : "Contact removed"); } catch {}
 }
 // Tasks can only be assigned to people who share a team with you (the task's team if it has one).
@@ -1360,7 +1456,7 @@ const peopleForTasks = (task) => { const tid=task&&task.team; const ts=myTeams()
 const msgText = m => { if (!m.kind) return shown(m); const p=m.kind==="media"? plainP(m) : null; const items=(p&&p.items)||[]; const lab=m.kind==="voice"? "🎤 Voice note ("+fmtDur(m.voice&&m.voice.dur)+")" : richLabel(m.kind, (items[0]||{}).t, items.length); const cap=plain(m); return cap? lab+" · "+cap : lab; };
 async function quickTask(msgs, opts={}){
   msgs=(msgs||[]).filter(m=>m && !m.deleted); if (!msgs.length || !S.canWrite) return;
-  const cid=S.active;
+  const cid=opts.cid||S.active; // the chat the message was sent in, even if the person has moved to another chat since
   // The task is named after the chat: the person's name for a one-on-one chat, the group's name for a group.
   // (A task conversation uses the chat it belongs to.) The message itself goes into the task's notes.
   let ch=S.channels.find(c=>c.id===cid); if (ch && ch.kind==="task" && ch.parent) ch=S.channels.find(c=>c.id===ch.parent)||ch;
@@ -1369,7 +1465,7 @@ async function quickTask(msgs, opts={}){
   const id="t"+now().toString(36)+uidShort().slice(0,3);
   const sf=smartFields(msgs, ch);
   try {
-    saveTaskFast(id, {title, notes, status:STATUSES[0].id, assignee:sf.assignee, due:sf.due, priority:sf.priority, channel:cid, fromMsg:msgs[0].id, fromMsgs:msgs.map(m=>m.id), fromText:msgs.map(msgText).join("\n"), fromBy:msgs[0].by, team:(curTeam()||{}).id||"", createdBy:S.me, at:now(), subtasks:[], log:[{at:now(), by:S.me, what:"created from "+(msgs.length>1? msgs.length+" messages":"a message")}]}, ()=>{
+    saveTaskFast(id, {title, notes, status:STATUSES[0].id, assignee:sf.assignee, due:sf.due, priority:sf.priority, channel:cid, fromMsg:msgs[0].id, fromMsgs:msgs.map(m=>m.id), fromText:msgs.map(msgText).join("\n"), fromBy:msgs[0].by, team:(ch && ch.kind==="dm")? "" : ((curTeam()||{}).id||""), createdBy:S.me, at:now(), subtasks:[], log:[{at:now(), by:S.me, what:"created from "+(msgs.length>1? msgs.length+" messages":"a message")}]}, ()=>{
       for (const m of msgs) store.update(`channels/${cid}/messages/${m.id}`, {taskId:id}).catch(()=>{});
       copyVoiceToTask(id, msgs);
     });
@@ -1405,6 +1501,9 @@ const b64e = buf => { let s=""; const u=new Uint8Array(buf); for (let i=0;i<u.le
 const b64d = s => { const b=atob(s); const u=new Uint8Array(b.length); for (let i=0;i<b.length;i++) u[i]=b.charCodeAt(i); return u; };
 const TE=new TextEncoder(), TD=new TextDecoder();
 const DEC=new Map();
+// Decrypted text is remembered per message envelope (its IV plus the end of its ciphertext, which holds the
+// authentication tag), so a message that copies another one's IV can never borrow that message's text.
+const decKey = env => env.iv+"|"+String(env.ct||"").slice(-24);
 // One encryption key per account, shared by all of the person's phones and computers (like WhatsApp
 // moving your chats to a new phone). The key is kept in a private record only that person can read.
 // Keys that older installs used are kept too, so messages sent to them still open everywhere.
@@ -1476,7 +1575,7 @@ async function seal(text, members){
   if (!targets.some(t=>t[0]===S.me && t[1]===E2E.dev)) targets.push([S.me,E2E.dev,E2E.pub]);
   const keys=[]; for (const [u,d,j] of targets) { try { const sk=await sharedKey(j); const wiv=crypto.getRandomValues(new Uint8Array(12)); keys.push({u,d,iv:b64e(wiv),k:b64e(await crypto.subtle.encrypt({name:"AES-GCM",iv:wiv},sk,raw))}); } catch {} }
   const env={v:1, pk:E2E.pub, iv:b64e(iv), ct:b64e(ct), keys};
-  DEC.set(env.iv, text);
+  DEC.set(decKey(env), text);
   return {env, mk};
 }
 async function openKey(env){
@@ -1490,10 +1589,10 @@ async function openKey(env){
 async function unseal(env){ const mk=await openKey(env); return TD.decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:b64d(env.iv)}, mk, b64d(env.ct))); }
 async function decryptMany(envs){
   let changed=false;
-  for (const env of envs) { if (!env || !env.iv || DEC.has(env.iv)) continue; try { DEC.set(env.iv, await unseal(env)); } catch { DEC.set(env.iv, false); } changed=true; }
+  for (const env of envs) { if (!env || !env.iv || DEC.has(decKey(env))) continue; try { DEC.set(decKey(env), await unseal(env)); } catch { DEC.set(decKey(env), false); } changed=true; }
   return changed;
 }
-function plain(m){ if (!m) return ""; if (!m.enc) return m.text||""; const v=DEC.get(m.enc.iv); return v===undefined? null : v; }
+function plain(m){ if (!m) return ""; if (!m.enc) return m.text||""; const v=DEC.get(decKey(m.enc)); return v===undefined? null : v; }
 const LOCKED="🔒 Encrypted on another device";
 function shown(m){ const v=plain(m); return v===null? "🔒 …" : v===false? LOCKED : v; }
 async function fingerprint(){ if (!E2E.pub) return ""; const h=new Uint8Array(await crypto.subtle.digest("SHA-256", TE.encode(E2E.pub.x+E2E.pub.y))); return Array.from(h.slice(0,8)).map(b=>String(b%100).padStart(2,"0")).join("").replace(/(\d{4})/g,"$1 ").trim(); }
@@ -1526,7 +1625,8 @@ async function loadProfiles(ids){
   scheduleRender();
 }
 function matchAddr(){
-  const byKey={...(S.matchByKey||{})}; for (const id of S.team) { const ph=(S.teamDocs[id]||{}).phone; if (ph && phoneKey(ph).length>=7) byKey[phoneKey(ph)]=id; }
+  const byKey={}; for (const id of S.team) { const ph=(S.teamDocs[id]||{}).phone; if (ph && phoneKey(ph).length>=7) byKey[phoneKey(ph)]=id; }
+  Object.assign(byKey, S.matchByKey||{});   // numbers the server matched always win over what a profile says
   const names={}, matched=new Set();
   for (const c of S.addr||[]) for (const p of c.p||[]) { const id=byKey[phoneKey(p)]; if (id && id!==S.me) { names[id]=c.n; matched.add(id); c.on=id; } }
   S.addrNames=names; S.onConcept=[...matched];
@@ -1551,8 +1651,17 @@ function saveAddr(list){
   S.addr=merged.sort((a,b)=>a.n.localeCompare(b.n)); ls.set("addr:"+S.me, S.addr); matchAddr(); findOnApp(); render();
   toast(`${clean.length} contacts · ${S.onConcept.length} on Task Message`);
 }
-async function importContacts(){
-  if (NATIVE && await nativeContacts()) return;
+// Before the phone asks for Contacts access, say plainly what happens with them (Google Play requires this).
+function contactsDisclosure(){ return new Promise(res=>{ let done=false; const fin=v=>{ if (!done) { done=true; res(v); } };
+  sheet("Find friends from your contacts", (draw, close)=>[
+    h("p",{class:"note", style:"margin:0 4px"}, "Task Message reads the contacts on your phone to show which of them use Task Message. The phone numbers (not the names) are checked with our server and aren't kept. You can turn this off any time in your phone's settings."),
+    h("button",{class:"primary wide", onclick:()=>{ fin(true); close(); }}, "Continue"),
+    h("button",{class:"ghost wide", onclick:()=>{ fin(false); close(); }}, "Not now")], {onClose:()=>fin(false)}); }); }
+async function importContacts(disclosed){   // disclosed===true: the sign-up screen already explained it
+  if (NATIVE) { const c=NP("Contacts");
+    if (c) { let p={}; try { p=await c.checkPermissions(); } catch {}
+      if (disclosed!==true && !(p.contacts==="granted" || p.contacts==="limited") && !(await contactsDisclosure())) return; }
+    if (await nativeContacts()) return; }
   if (navigator.contacts && navigator.contacts.select) {
     try { const r=await navigator.contacts.select(["name","tel"],{multiple:true}); if (r && r.length) { saveAddr(r.map(c=>({n:(c.name||[])[0]||"", p:c.tel||[]}))); return; } } catch {}
   }
@@ -1873,21 +1982,25 @@ function chatMenu(c, x, y){
 }
 
 // ---------- task attachments ----------
-function taskFilesSetter(){ const id=S.openTask; return arr=>{ if (S.draftTask) S.draftTask.files=arr; if (id && id!=="new") store.update("tasks/"+id,{files:arr}).catch(()=>{}); render(); }; }
+function taskFilesSetter(){ const id=S.openTask; return arr=>{ if (S.draftTask && S.openTask===id) S.draftTask.files=arr; if (id && id!=="new") store.update("tasks/"+id,{files:arr}).catch(()=>{}); render(); }; }
 function addTaskPhotos(){
-  const set=taskFilesSetter();
+  const set=taskFilesSetter(), tid=S.openTask;
+  // after the upload, add to the task the photos were picked for — even if another task (or none) is open by then
+  const filesNow = () => (S.openTask===tid && S.draftTask)? (S.draftTask.files||[]) : ((S.tasks.find(t=>t.id===tid)||{}).files||[]);
   const inp=h("input",{type:"file", accept:"image/*", multiple:true, hidden:true, onchange:async e=>{ const fs=[...(e.target.files||[])]; inp.remove(); if (!fs.length) return;
     const add=[]; toast("Adding…");
     for (const f of fs.slice(0,8)) { try { const small=await shrinkImage(f); if (DB) { if (!ASSETS) { toast("Photo uploads are not ready yet."); break; } const r=await ASSETS.upload(small,{type:small.type||"image/jpeg"}); add.push({id:uidShort(), kind:"image", asset:r.id}); } else add.push({id:uidShort(), kind:"image", localUrl:URL.createObjectURL(small)}); } catch { toast("A photo didn't upload."); } }
-    if (add.length) { set([...(S.draftTask.files||[]), ...add]); toast(add.length===1? "Photo added" : add.length+" photos added"); } }});
+    if (add.length) { set([...filesNow(), ...add]); toast(add.length===1? "Photo added" : add.length+" photos added"); } }});
   document.body.append(inp); inp.click();
 }
 async function storeTaskVoice(blob, dur, peaks){
   if (blob.size>3.5*1024*1024) { toast("That recording is too long."); return; }
-  const set=taskFilesSetter(); const vid="v"+now().toString(36)+uidShort().slice(0,4);
+  const set=taskFilesSetter(), tid=S.openTask; const vid="v"+now().toString(36)+uidShort().slice(0,4);
+  const filesNow = () => (S.openTask===tid && S.draftTask)? (S.draftTask.files||[]) : ((S.tasks.find(t=>t.id===tid)||{}).files||[]);
   try { const b64=await blobToB64(blob); const parts=Math.ceil(b64.length/CHUNK); const tk=S.openTask && S.openTask!=="new"? S.openTask : ""; for (let i=0;i<parts;i++) await guarded(store.set(`voice/${vid}/parts/${i}`, {d:b64.slice(i*CHUNK,(i+1)*CHUNK), by:S.me, task:tk}));
     VOICE_URLS[vid]=URL.createObjectURL(blob);
-    set([...((S.draftTask&&S.draftTask.files)||[]), {id:vid, kind:"voice", by:S.me, at:now(), voice:{id:vid, parts, mime:blob.type||"audio/webm", dur:Math.round(dur*10)/10, peaks}}]); toast("Voice memo added");
+    if (tid==="new" && S.openTask!=="new") { toast("The voice memo wasn't added: the task was closed first."); return; }
+    set([...filesNow(), {id:vid, kind:"voice", by:S.me, at:now(), voice:{id:vid, parts, mime:blob.type||"audio/webm", dur:Math.round(dur*10)/10, peaks}}]); toast("Voice memo added");
   } catch { toast("The voice memo didn't save."); }
 }
 function viewPhoto(src){ const o=overlay("photoview","Photo"); o.append(h("button",{class:"sc-ic pvclose","aria-label":"Close", onclick:()=>o.remove()}, svg(IC.x)), h("img",{src, alt:"Task photo"})); o.addEventListener("click", e=>{ if (e.target===o) o.remove(); }); }
@@ -2001,8 +2114,10 @@ function makeDocStore(sb){
   const colOf = p => p.split("/").slice(0,-1).join("/");
   return {
     async set(path, data){ const {error}=await sb.from("docs").upsert({path, col:colOf(path), data, updated_at:new Date().toISOString()}); if (error) throw sbErr(error); },
-    async update(path, data){ const {error}=await sb.rpc("doc_merge", {p_path:path, p_patch:data}); if (error) throw sbErr(error); },
-    async del(path){ const {error}=await sb.from("docs").delete().eq("path", path); if (error) throw sbErr(error); },
+    // doc_merge returns how many rows it changed: 0 means it was deleted or you can't change it.
+    async update(path, data){ const {data:n, error}=await sb.rpc("doc_merge", {p_path:path, p_patch:data}); if (error) throw sbErr(error); if (n===0) throw {code:"gone", message:"It was deleted or you no longer have access to it."}; },
+    async del(path){ const {data, error}=await sb.from("docs").delete().eq("path", path).select("path"); if (error) throw sbErr(error);
+      if (!(data||[]).length) { const {data:still}=await sb.from("docs").select("path").eq("path", path).maybeSingle(); if (still) throw {code:"denied"}; } },
     async get(path){ const {data, error}=await sb.from("docs").select("data").eq("path", path).maybeSingle(); if (error) throw sbErr(error); return data? data.data : null; },
     sub(col, cb){
       // Live list of one collection. Phones drop the live connection when the app goes to the background,
@@ -2058,7 +2173,7 @@ function getAppPage(){
       storeLinks(),
       h("div",{class:"ganote"}, svg('<rect x="2.500" y="4" width="15" height="10.500" rx="1.600"/><path d="M6.500 18h7M10 14.500V18"/><rect x="15.500" y="9" width="6" height="11" rx="1.400"/>'),
         h("p",{}, h("b",{}, "Want it on a computer?"), " Open this website on your computer, then scan the code there with the app on your phone."))),
-    h("p",{class:"lqfoot"}, svg(ICF.lock), " Your personal messages are end-to-end encrypted"));
+    h("p",{class:"lqfoot"}, svg(ICF.lock), " Your personal messages are encrypted"));
 }
 function openLogin(){
   if (document.getElementById("onboard")) return;
@@ -2067,7 +2182,7 @@ function openLogin(){
     if (phoneBrowser()) { o.replaceChildren(getAppPage()); return; }
     const box=linkQRPanel(); o.replaceChildren(h("div",{class:"ob2 lqpage"}, h("div",{class:"lqbrand"}, h("img",{src:"icon.svg", alt:""}), h("b",{}, "Task Message")), box,
       h("div",{class:"lqget"}, h("span",{}, "Don't have Task Message yet? Get it on your phone:"), storeLinks()),
-      h("p",{class:"lqfoot"}, svg(ICF.lock), " Your personal messages are end-to-end encrypted")));
+      h("p",{class:"lqfoot"}, svg(ICF.lock), " Your personal messages are encrypted")));
     return;
   }
   const wide = () => !NATIVE_APP() && window.innerWidth>=700;
@@ -2123,11 +2238,11 @@ function openLogin(){
 }
 function explainAuthError(e){
   const m=String((e && (e.message||e.msg||e.error_description)) || e || "");
-  if (/signups? not allowed|signup.*disabled/i.test(m)) return "Sign-ups are turned off. In Supabase: Authentication → Sign In / Providers → turn on “Allow new users to sign up”, then Save.";
-  if (/unsupported phone provider|phone.*(provider|logins?).*(disabled|not enabled)|phone_provider_disabled/i.test(m)) return "Phone sign-in is off. In Supabase: Authentication → Sign In / Providers → Phone → turn on “Enable Phone provider”, then Save.";
+  if (/signups? not allowed|signup.*disabled/i.test(m)) { console.warn("auth:", m); return "New sign-ups are paused right now. Please try again later."; }
+  if (/unsupported phone provider|phone.*(provider|logins?).*(disabled|not enabled)|phone_provider_disabled/i.test(m)) { console.warn("auth:", m); return "Phone sign-in isn't available right now. Please try again later."; }
   if (/rate limit|too many/i.test(m)) return "Too many tries. Wait a minute and try again.";
-  if (/expired|invalid.*(token|otp)|token.*invalid/i.test(m)) return "That code didn't work. Check the test number and code in Supabase (format 12125551234=123456), then try again.";
-  if (/twilio|sms|send/i.test(m)) return "The text couldn't be sent: "+m;
+  if (/expired|invalid.*(token|otp)|token.*invalid/i.test(m)) return "That code didn't work or has expired. Check the code in the text message, or ask for a new one.";
+  if (/twilio|sms|send/i.test(m)) { console.warn("auth:", m); return "We couldn't send the text message. Check the number and try again."; }
   if (/fetch|network|load failed/i.test(m)) return "Can't connect to Task Message. Check your internet connection. If this phone has an internet filter or VPN, it may be blocking the app.";
   return m || "Something went wrong. Try again.";
 }
@@ -2161,12 +2276,12 @@ function openProfileSetup(u, existing){
 function openFindContacts(){
   const o=overlay("onboard","Find your contacts"); o.id="findc";
   o.replaceChildren(obScreen({
-    title:"Find your friends", sub:"See which of your contacts already use Task Message. Only the numbers in your phone are checked, and your address book isn't uploaded.",
+    title:"Find your friends", sub:"See which of your contacts already use Task Message. The phone numbers in your contacts are checked with our server to find who uses the app. Names aren't sent, and the numbers aren't kept.",
     body:[h("div",{class:"obperks"},
       h("div",{}, h("span",{class:"obpk"}, svg(IC.chat)), h("span",{}, h("b",{}, "Chat with anyone"), h("span",{}, "Private chats, groups, voice notes and photos"))),
       h("div",{}, h("span",{class:"obpk"}, svg(IC.knot)), h("span",{}, h("b",{}, "Turn messages into tasks"), h("span",{}, "Swipe a message to make it a task"))),
-      h("div",{}, h("span",{class:"obpk"}, svg(ICF.lock)), h("span",{}, h("b",{}, "Private by design"), h("span",{}, "Messages are end-to-end encrypted"))))],
-    label:"Find my contacts", go:()=>{ o.remove(); importContacts(); },
+      h("div",{}, h("span",{class:"obpk"}, svg(ICF.lock)), h("span",{}, h("b",{}, "Private by design"), h("span",{}, "Messages are encrypted"))))],
+    label:"Find my contacts", go:()=>{ o.remove(); importContacts(true); },
     foot:h("button",{class:"oblink center", onclick:()=>o.remove()}, "Not now")}));
 }
 // ===================== "How Task Message works" — the first-time walkthrough =====================
@@ -2200,7 +2315,7 @@ function tourPages(){
       art:h("div",{class:"ta ta-pc"},
         h("div",{class:"tlaptop"}, h("div",{class:"tscreen"}, h("div",{class:"tqr"}, ...Array.from({length:49},(_,k)=>h("i",{class:[0,1,2,7,9,14,15,16,4,5,6,11,13,18,19,20,28,29,30,35,37,42,43,44,24,10,22,26,32,39,46,17,33].includes(k)?"on":""})))), h("div",{class:"tbase"})),
         h("div",{class:"tphone"}, h("div",{class:"tbeam"})))},
-    {key:"private", title:"Private by design", sub:"Messages are end-to-end encrypted and kept on your phone, not stored on our servers. Only you and the people in the chat can read them.",
+    {key:"private", title:"Private by design", sub:"Messages are encrypted and kept on your phone. Our server holds them only until they're delivered.",
       art:h("div",{class:"ta ta-lock"}, h("div",{class:"tlock"}, svg(ICF.lock)), bub("Only you two can read this", true, "tlb"))},
   ];
 }
@@ -2313,6 +2428,7 @@ function openVisPicker(f, title){
 
 async function startLive(u){
   DB=makeDocStore(SB); ASSETS=makeAssets(SB); S.mode="live"; S.me=u.id; S.canWrite=true;
+  if (NATIVE) setTimeout(()=>{ offerRestore().catch(()=>{}); }, 5000);   // new phone: offer the backup that came along, right after signing in
   const b=$("#banner"); if (b) b.hidden=true;
   const was=ls.get("me:"+S.me, null);
   S.people[S.me]={id:S.me, name:(was&&was.name)||"You", avatarUrl:"", color:colorFor(S.me)};
@@ -2390,7 +2506,7 @@ function iconBadge(){
   if (S.mode!=="live") return;
   if (!IB.ready) return;                                   // wait until the chat list has loaded, so we never wipe it to 0 by mistake
   const ids=S.channels.filter(c=>unread(c) && !isMuted(c)).map(c=>c.id), n=ids.length, key=ids.sort().join(",");
-  const b=NP("Badge"); if (b) { try { n? b.set({count:n}) : b.clear(); } catch {} }
+  const b=NP("Badge"); if (b) { try { Promise.resolve(n? b.set({count:n}) : b.clear()).catch(()=>{}); } catch {} }
   if (key===IB.last) return; IB.last=key;
   clearTimeout(IB.t); IB.t=setTimeout(()=>{ if (DB && S.me) store.set("data/users/"+S.me+"/badge", {c:Object.fromEntries(ids.map(id=>[id,1]))}).catch(()=>{}); }, 1200);
 }
@@ -2479,7 +2595,13 @@ function updateTypingUI(){
   document.querySelectorAll(".pvt[data-cid]").forEach(el=>{ const t=typText(el.dataset.cid); if (el.dataset.orig===undefined) el.dataset.orig=el.textContent; el.classList.toggle("typing", !!t); el.textContent = t? t.txt : el.dataset.orig; });
   const sub=$("#thead-sub"); if (sub) { const t=typText(S.active); if (sub.dataset.orig===undefined) sub.dataset.orig=sub.textContent; sub.classList.toggle("typing", !!t); sub.textContent = t? t.txt : sub.dataset.orig; }
   const row=$("#typingrow"); if (row) { const t=typText(S.active); const st=$("#stream"); const atB=st && st.scrollHeight-st.scrollTop-st.clientHeight<90;
-    row.hidden=!t; if (t) { const c=S.channels.find(x=>x.id===S.active)||{}; const ids=Object.keys(RT.typing[S.active]||{}); row.querySelector(".tyname").textContent = c.kind==="dm"? "" : nameOf(ids[0]).replace(/^Example:\s*/,"").split(" ")[0]; row.classList.toggle("rec", t.rec); if (atB && st) st.scrollTop=st.scrollHeight; } }
+    clearTimeout(row._tyOut);
+    if (t) { const c=S.channels.find(x=>x.id===S.active)||{}; const ids=Object.keys(RT.typing[S.active]||{}); const grp=c.kind!=="dm";
+      if (row.hidden) row.classList.remove("still"); row.hidden=false; row.classList.remove("out"); row.classList.toggle("ingrp", grp);
+      row.querySelector(".tyname").textContent = !grp? "" : nameOf(ids[0]).replace(/^Example:\s*/,"").split(" ")[0];
+      const av=row.querySelector(".tyav"); if (av && grp && av.dataset.u!==ids[0]) { av.dataset.u=ids[0]; av.replaceChildren(avatar(ids[0], "mavi")); }
+      row.setAttribute("aria-label", t.txt); row.classList.toggle("rec", t.rec); if (atB && st) st.scrollTop=st.scrollHeight; }
+    else if (!row.hidden) { row.classList.add("out"); row._tyOut=setTimeout(()=>{ row.hidden=true; row.classList.remove("out"); }, ms(200)); } }
 }
 function demoTyping(cid, kind="typing"){ const c=S.channels.find(x=>x.id===cid); if (!c) return; const peer=(c.members||[]).find(u=>u!==S.me); if (!peer) return; (RT.typing[cid]||(RT.typing[cid]={}))[peer]={k:kind, at:Date.now(), demo:true}; updateTypingUI(); }
 
@@ -2506,7 +2628,7 @@ function ticks(m, c){
 
 // ===================== rich messages (photos, videos, files, contacts, location) =====================
 const MEDIA_CACHE={}, MEDIA_P={};
-function plainP(m){ if (m.local) return m.local; if (m.payload) return m.payload; if (!m.penc) return null; const v=DEC.get(m.penc.iv); if (v===undefined) return null; if (v===false) return false; try { return JSON.parse(v); } catch { return false; } }
+function plainP(m){ if (m.local) return m.local; if (m.payload) return m.payload; if (!m.penc) return null; const v=DEC.get(decKey(m.penc)); if (v===undefined) return null; if (v===false) return false; try { return JSON.parse(v); } catch { return false; } }
 function richLabel(kind, sub, n){ if (kind==="voice") return "🎤 Voice note"; if (kind==="media") return sub==="video"? "🎥 Video" : sub==="file"? "📄 Document" : (n>1? "📷 "+n+" photos" : "📷 Photo"); if (kind==="contact") return "👤 Contact"; if (kind==="location") return "📍 Location"; return ""; }
 function lastPreview(l){
   if (!l || !hereOK(l, NATIVE_APP()? {has:()=>true} : null)) return ""; const cap = l.enc? shown(l) : (l.text||"");
@@ -2557,7 +2679,9 @@ function videoPoster(url){
 }
 async function uploadEncrypted(blob, mime){
   let up=blob, k="", iv="";
-  if (E2E.ready && window.crypto && crypto.subtle) { const key=crypto.getRandomValues(new Uint8Array(32)); const ivb=crypto.getRandomValues(new Uint8Array(12)); const ck=await crypto.subtle.importKey("raw", key, {name:"AES-GCM"}, false, ["encrypt"]); up=new Blob([await crypto.subtle.encrypt({name:"AES-GCM", iv:ivb}, ck, await blob.arrayBuffer())], {type:"application/octet-stream"}); k=b64e(key); iv=b64e(ivb); }
+  // Every chat file is locked with its own random key (kept inside the message, not with the file), so the
+  // stored file is unreadable on its own, whether or not message encryption has finished starting up.
+  if (window.crypto && crypto.subtle) { const key=crypto.getRandomValues(new Uint8Array(32)); const ivb=crypto.getRandomValues(new Uint8Array(12)); const ck=await crypto.subtle.importKey("raw", key, {name:"AES-GCM"}, false, ["encrypt"]); up=new Blob([await crypto.subtle.encrypt({name:"AES-GCM", iv:ivb}, ck, await blob.arrayBuffer())], {type:"application/octet-stream"}); k=b64e(key); iv=b64e(ivb); }
   if (!SB) return {local:URL.createObjectURL(blob), k:"", iv:""};
   const path=S.me+"/"+Date.now().toString(36)+uidShort()+".bin";
   const {error}=await SB.storage.from("media").upload(path, up, {contentType:"application/octet-stream", upsert:false});
@@ -2596,7 +2720,17 @@ async function sendMedia(cid, files, caption, kindHint){
   }
 }
 function pickFiles(opts){
-  const inp=h("input",{type:"file", accept:opts.accept, multiple:!!opts.multiple, capture:opts.capture||null, hidden:true, onchange:e=>{ const fs=[...(e.target.files||[])]; inp.remove(); if (fs.length) opts.done(fs); }});
+  let got=false, opened=false;
+  const inp=h("input",{type:"file", accept:opts.accept, multiple:!!opts.multiple, capture:opts.capture||null, hidden:true, onchange:e=>{ got=true; const fs=[...(e.target.files||[])]; inp.remove(); if (fs.length) opts.done(fs); }});
+  // Android gives no sign when Camera access is turned off: the camera never opens and nothing comes back.
+  // If the app was never hidden by a camera screen and no photo arrived, say how to allow the camera.
+  if (opts.capture && NATIVE && PLAT==="android") {
+    const vis=()=>{ if (document.visibilityState==="hidden") opened=true; };
+    const done=()=>{ document.removeEventListener("visibilitychange", vis); setTimeout(()=>{ if (!got && !opened) toast("The camera didn't open. Allow Camera for Task Message in your phone's Settings → Apps → Task Message → Permissions.", {ms:6000}); }, 400); };
+    document.addEventListener("visibilitychange", vis);
+    inp.addEventListener("cancel", done, {once:true});
+    setTimeout(()=>document.removeEventListener("visibilitychange", vis), 120000);
+  }
   document.body.append(inp); inp.click();
 }
 function openAttach(anchor){
@@ -2605,7 +2739,7 @@ function openAttach(anchor){
   const item=(cls, icon, label, fn)=>h("button",{onclick:()=>{ scrim.remove(); fn(); }}, h("span",{class:"aic "+cls}, svg(icon)), label);
   scrim.append(h("div",{class:"popmenu attachmenu", role:"menu", style:`left:${Math.max(8, Math.min(r.left-20, innerWidth-236))}px;bottom:${innerHeight-r.top+10}px`},
     item("a-photo", ICF.image, "Photos & Videos", ()=>pickFiles({accept:"image/*,video/*", multiple:true, done:fs=>openMediaPreview(fs.slice(0,10))})),
-    item("a-cam", ICF.camera, "Camera", ()=>pickFiles({accept:"image/*,video/*", capture:"environment", done:fs=>openMediaPreview(fs)})),
+    item("a-cam", ICF.camera, "Camera", ()=>pickFiles({accept: NATIVE && PLAT==="android"? "image/*" : "image/*,video/*", capture:"environment", done:fs=>openMediaPreview(fs)})), // Android opens its video recorder when video is allowed, so the Camera button takes photos there
     item("a-doc", ICF.doc, "Document", ()=>pickFiles({accept:"*/*", done:fs=>sendMedia(S.active, fs.slice(0,1), "", "file")})),
     item("a-loc", ICF.pin2, "Location", ()=>{ $("#composer")?.blur(); openLocationPicker(); }),
     item("a-con", ICF.contact, "Contact", ()=>{ $("#composer")?.blur(); openContactPicker(); })));
@@ -2649,7 +2783,7 @@ async function shareMedia(it){
     const url=await ensureMedia(it); const blob=await (await fetch(url)).blob();
     const ext=(it.t==="video"? "mp4" : (blob.type.split("/")[1]||"jpg").replace("jpeg","jpg")), name=it.name||("photo."+ext);
     const FS=NP("Filesystem"), SH=NP("Share");
-    if (FS && SH) { const w=await FS.writeFile({path:name, data:b64Of(await blob.arrayBuffer()), directory:"CACHE"}); await SH.share({files:[w.uri]}); return; }
+    if (FS && SH) { await fsWriteChunked(FS, {path:name, directory:"CACHE"}, await blob.arrayBuffer()); const w=await FS.getUri({path:name, directory:"CACHE"}); await SH.share({files:[w.uri]}); return; }
     const f=new File([blob], name, {type:blob.type});
     if (navigator.canShare && navigator.canShare({files:[f]})) { await navigator.share({files:[f]}); return; }
     const a=h("a",{href:url, download:name}); document.body.append(a); a.click(); a.remove();
@@ -2761,7 +2895,7 @@ const safeName = it => (it.name||"file").replace(/[\\/:*?"<>|]/g,"_").slice(0,12
 async function saveFileOut(it, blob){
   blob=blob||await fileBlobOf(it); const name=safeName(it);
   const FS=NP("Filesystem"), SH=NP("Share");
-  if (FS && SH) { const w=await FS.writeFile({path:name, data:b64Of(await blob.arrayBuffer()), directory:"CACHE"}); await SH.share({files:[w.uri], title:name}); return; }
+  if (FS && SH) { await fsWriteChunked(FS, {path:name, directory:"CACHE"}, await blob.arrayBuffer()); const w=await FS.getUri({path:name, directory:"CACHE"}); await SH.share({files:[w.uri], title:name}); return; }
   const f=new File([blob], name, {type:blob.type});
   if (phoneBrowser() && navigator.canShare && navigator.canShare({files:[f]})) { await navigator.share({files:[f]}); return; }
   const url=URL.createObjectURL(blob); const a=h("a",{href:url, download:name}); document.body.append(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url), 60000);
@@ -2781,7 +2915,8 @@ function openFile(it){
     const fallback=(why)=>h("div",{class:"docv-card"}, h("span",{class:"docv-ic"}, ext||svg(ICF.doc)), h("b",{}, it.name||"Document"), h("p",{}, why),
       h("button",{class:"primary wide", onclick:()=>shareBtn.click()}, NATIVE_APP()? "Open in another app" : "Download"));
     let view;
-    if (kind==="pdf") view=h("iframe",{class:"docv-frame", src:url, title:it.name||"PDF"});
+    if (kind==="pdf" && NATIVE && PLAT==="android") view=fallback("PDFs open in your phone's PDF viewer.");   // Android's in-app browser can't show PDFs
+    else if (kind==="pdf") view=h("iframe",{class:"docv-frame", src:url, title:it.name||"PDF"});
     else if (kind==="image") view=h("div",{class:"docv-img"}, h("img",{src:url, alt:it.name||""}));
     else if (kind==="video") view=h("video",{class:"docv-media", src:url, controls:"", playsinline:""});
     else if (kind==="audio") view=h("div",{class:"docv-audio"}, h("span",{class:"docv-ic"}, ext||"♪"), h("audio",{src:url, controls:""}));
@@ -2797,7 +2932,7 @@ function renderMedia(m, p){
     return h("button",{class:"fcard", onclick:e=>{ e.stopPropagation(); if (!m.pending) openFile(it); }}, h("span",{class:"fic"}, ext||svg(ICF.doc)), h("span",{class:"fnm"}, h("b",{}, it.name||"Document"), h("span",{}, (it.size? fmtSize(it.size):"")+(m.pending? " · sending "+(m.prog||"") : ""))), m.pending? h("span",{class:"spin dark"}) : svg(IC.arrow)); }
   const shownItems=items.slice(0,4);
   shownItems.forEach((it,i)=>{
-    const ar = items.length===1 && it.w && it.h? `aspect-ratio:${Math.max(.56,Math.min(1.8,it.w/it.h))}` : "";
+    const ar = items.length===1 && it.w && it.h? (r=>`aspect-ratio:${r};--ar:${r}`)(+Math.max(.56,Math.min(1.8,it.w/it.h)).toFixed(3)) : "";
     const cell=h("div",{class:"mcell"+(it.t==="video"?" vid":""), style:ar, "data-mk":m.id+":"+i, onclick:e=>{ e.stopPropagation(); if (S.selecting || m.pending) return; openViewer(items, i, plain(m)||"", {m}); }});
     const cached = it.local || (it.path && MEDIA_CACHE[it.path]);
     if (it.t==="video") { cell.append(it.thumb? h("img",{src:it.thumb, alt:""}) : it.local? h("video",{src:it.local, muted:true, playsinline:true, preload:"metadata"}) : h("span"), h("span",{class:"playo"}, svg(IC.play)), it.dur? h("span",{class:"vdurb"}, fmtDur(it.dur)) : ""); }
@@ -2822,7 +2957,7 @@ const mapsLink = (lat,lng) => /iPhone|iPad|Macintosh/.test(navigator.userAgent)?
 function renderLocation(p){
   if (!p || p.lat==null) return h("span",{class:"tx"},"📍 Location");
   return h("a",{class:"lcard", href:mapsLink(p.lat,p.lng), target:"_blank", rel:"noopener", onclick:e=>e.stopPropagation()},
-    h("div",{class:"lmap", style:mapStyle(p.lat,p.lng,250,150)}, h("span",{class:"lpin2"}, h("i"), svg('<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.4" fill="#fff" stroke="none"/>')), h("span",{class:"losm"}, "© OpenStreetMap")),
+    h("div",{class:"lmap", style:mapStyle(p.lat,p.lng,250,150)}, h("span",{class:"osmcredit", style:"position:absolute;right:4px;bottom:2px;font-size:9px;line-height:1;padding:2px 4px;border-radius:4px;background:rgba(255,255,255,.75);color:#333;pointer-events:none"}, "© OpenStreetMap"), h("span",{class:"lpin2"}, h("i"), svg('<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.4" fill="#fff" stroke="none"/>')), h("span",{class:"losm"}, "© OpenStreetMap")),
     h("div",{class:"lmeta2", title:p.lat.toFixed(5)+", "+p.lng.toFixed(5)},
       h("span",{class:"lic"}, svg('<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.4"/>')),
       h("span",{class:"ltx"}, h("b",{}, p.label||p.name||"Shared location"), h("span",{}, "Open in Maps")),
@@ -2838,7 +2973,7 @@ function openLocationPicker(){
     const lat=+pos.coords.latitude.toFixed(6), lng=+pos.coords.longitude.toFixed(6), acc=Math.round(pos.coords.accuracy||0);
     box.lastChild.replaceWith(h("div",{class:"locprev"}, h("div",{class:"lmap big", style:mapStyle(lat,lng,320,180)}, h("span",{class:"lpin"}, svg(ICF.pin2))), h("p",{class:"note"}, "Accurate to "+acc+" m · © OpenStreetMap"),
       h("button",{class:"primary wide", onclick:async()=>{ scrim.remove(); const id=newMsgId(); addPending({id, cid, by:S.me, at:now(), kind:"location", local:{lat,lng,acc}, pending:true}); try { await sendRich(cid, "location", {lat,lng,acc}, "", {}, id); if (!SB) { const m=S.pend.find(x=>x.id===id); if (m) m.pending=false; scheduleRender(); } } catch { dropPending(id); } }}, svg(ICF.pin2), "Send your current location")));
-  }, err=>{ box.lastChild.replaceWith(h("p",{class:"note"}, err && err.code===1? "Location is blocked. On iPhone: Settings → Privacy & Security → Location Services → Safari Websites → While Using the App." : "Couldn't get your location. Try again outside or with Wi-Fi on.")); }, {enableHighAccuracy:true, timeout:15000, maximumAge:30000});
+  }, err=>{ box.lastChild.replaceWith(h("p",{class:"note"}, err && err.code===1? (NATIVE && PLAT==="android"? "Location is turned off for Task Message. Open your phone's Settings → Apps → Task Message → Permissions → Location → Allow while using the app." : NATIVE? "Location is turned off for Task Message. Open iPhone Settings → Task Message → Location → While Using the App." : phoneBrowser()? "Location is blocked. On iPhone: Settings → Privacy & Security → Location Services → Safari Websites → While Using the App. On Android: allow location for this site in Chrome." : "Location is blocked for this site. Allow it in your browser's site settings.") : "Couldn't get your location. Try again outside or with Wi-Fi on.")); }, {enableHighAccuracy:true, timeout:15000, maximumAge:30000});
 }
 // --- contacts ---
 function renderContactCard(p){
@@ -2848,7 +2983,7 @@ function renderContactCard(p){
     h("div",{class:"cchead"}, uid && S.people[uid]? avatar(uid,"lg") : monogram(p.n, "glyph g44"), h("div",{class:"ccx"}, h("b",{}, p.n||ph), h("span",{}, ph))),
     h("div",{class:"ccacts"},
       uid? h("button",{onclick:async()=>{ const id=await ensureDM(uid); if (id) selectChannel(id); }}, "Message") : ph? h("a",{href:"sms:"+normPhone(ph)+"?&body="+encodeURIComponent("Join me on Task Message")}, "Invite") : "",
-      uid && !S.contacts.includes(uid)? h("button",{onclick:()=>setContact(uid,true)}, "Save") : ph? h("a",{href:"tel:"+normPhone(ph)}, "Call") : ""));
+      uid && !S.contacts.includes(uid)? h("button",{onclick:()=>setContact(uid,true,ph)}, "Save") : ph? h("a",{href:"tel:"+normPhone(ph)}, "Call") : ""));
 }
 function openContactPicker(){
   const cid=S.active; if (!cid) return; let q="";
@@ -2917,7 +3052,7 @@ const muteUntil = id => { const u=(S.nt.mute||{})[id]; return u===undefined || u
 const mutedId = id => { const u=muteUntil(id); return u===0 || (u!==null && u>now()); };
 const isMuted = c => !!c && (mutedId(c.id) || (c.kind==="task" && !!c.parent && mutedId(c.parent)));
 function muteText(c){ const u=muteUntil(c.id); if (u===0) return "Always"; if (u && u>now()) { const d=new Date(u); const same=new Date().toDateString()===d.toDateString(); return "Until "+(same? d.toLocaleTimeString([], {hour:"numeric", minute:"2-digit"}) : d.toLocaleDateString([], {weekday:"short", month:"short", day:"numeric"})); } return c.parent && mutedId(c.parent)? "Group muted" : "Off"; }
-function saveNt(){ ls.set("nt", S.nt); savePrefsDoc(); }
+function saveNt(){ ls.set("nt", S.nt); savePrefsDoc(true); }
 function setMute(cid, until){ const m={...(S.nt.mute||{})}; if (until===null) delete m[cid]; else m[cid]=until; S.nt.mute=m; saveNt(); render(true); toast(until===null? "Unmuted" : "Muted"); }
 function setChatTone(cid, id){ const t={...(S.nt.tones||{})}; if (!id) delete t[cid]; else t[cid]=id; S.nt.tones=t; saveNt(); }
 function toggleUnread(c){ const u=S.nt.unr||[]; if (unread(c)) { S.nt.unr=u.filter(x=>x!==c.id); S.lastRead[c.id]=now(); ls.set("lastRead",S.lastRead); ucClear(c.id); } else S.nt.unr=[...new Set([...u, c.id])]; saveNt(); render(true); }
@@ -3185,7 +3320,7 @@ async function answerInvite(v, accept){
   try {
     if (SB) { const {error}=await SB.rpc("respond_invite", {p_path:"invites/"+v.id, p_accept:accept}); if (error) throw error; }
     else { if (accept) { const t=S.teams.find(x=>x.id===v.team); if (t) await store.update("teams/"+v.team, {members:[...new Set([...(t.members||[]), S.me])]}); } await store.update("invites/"+v.id, {status: accept? "accepted" : "declined"}); }
-    if (accept) { S.teamId=v.team; ls.set("teamId", v.team); toast("You joined "+(v.teamName||"the team"), {label:"Open", fn:()=>{ S.view="team"; ls.set("view","team"); render(); }}); }
+    if (accept) { S.teamId=v.team; ls.set("teamId", v.team); applyStages(); toast("You joined "+(v.teamName||"the team"), {label:"Open", fn:()=>{ S.view="team"; ls.set("view","team"); render(); }}); }
     else toast("Invite declined");
     S.invites=(S.invites||[]).map(x=>x.id===v.id? {...x, status: accept? "accepted":"declined"} : x); render(true);
   } catch (e) { toast("Couldn't answer the invite. Try again."); }
@@ -3246,7 +3381,14 @@ function clearLocalCopy(){ try { indexedDB.deleteDatabase("concept"); } catch {}
 
 // ===================== WhatsApp-style storage: every chat is downloaded to this device =====================
 // The server only holds messages until everyone in the chat has them on their device (or for 30 days).
-const mergeById = (a, b) => { const m=new Map(); for (const x of a||[]) m.set(x.id, x); for (const x of b||[]) m.set(x.id, {...(m.get(x.id)||{}), ...x}); return [...m.values()].sort((x,y)=>(x.at||0)-(y.at||0)); };
+// A deleted or edited message replaces the saved copy (keeping only this device's own fields), so content that
+// was removed on the server — an old encrypted text, photo or voice note — doesn't survive on the phone.
+const LOCAL_ONLY=["local","hist","prog","_fast","pending"];
+const mergeById = (a, b) => { const m=new Map(); for (const x of a||[]) m.set(x.id, x);
+  for (const x of b||[]) { const o=m.get(x.id);
+    if (o && (x.deleted || x.edited)) { const keep={}; for (const k of LOCAL_ONLY) if (k in o) keep[k]=o[k]; m.set(x.id, x.deleted? {...keep, ...x} : {...keep, ...x}); }
+    else m.set(x.id, {...(o||{}), ...x}); }
+  return [...m.values()].sort((x,y)=>(x.at||0)-(y.at||0)); };
 let SYNCING=false, SYNC_AGAIN=false, SYNC_T=0;
 function syncSoon(){ clearTimeout(SYNC_T); SYNC_T=setTimeout(syncAll, 1200); }
 async function syncAll(){
@@ -3255,21 +3397,37 @@ async function syncAll(){
   try {
     const meta=(await LOCAL.load("syncmeta"))||{};
     for (const c of [...S.channels]) {
-      const top=(c.last&&c.last.at)||0; if (!top || (meta[c.id]||0)>=top) continue;
-      let q=SB.from("docs").select("path,data").eq("col","channels/"+c.id+"/messages").order("updated_at",{ascending:true}).limit(1000);
-      if (meta[c.id]) q=q.gte("updated_at", new Date(meta[c.id]-10*60e3).toISOString());
-      const {data, error}=await q; if (error) continue;
-      let rows=(data||[]).map(r=>({id:r.path.split("/").pop(), ...r.data}));
+      // Re-check a chat when it has a newer message, and every 10 minutes anyway (edits and deletes of older
+      // messages don't change the newest message). Server times are used, not phone clocks.
+      const top=(c.last&&c.last.at)||0; if (!top) continue;
+      if ((meta[c.id]||0)>=top && now()-(meta["t:"+c.id]||0) < 10*60e3) continue;
+      const since=meta["u:"+c.id]||0; let data=[], failed=false;
+      // Fetch every page (stopping at 1000 would lose messages). Pages continue from the last row seen
+      // (server time, then path), so a message changed while paging is fetched again instead of being skipped.
+      let cur=null;
+      for (;;) {
+        let q=SB.from("docs").select("path,data,updated_at").eq("col","channels/"+c.id+"/messages").order("updated_at",{ascending:true}).order("path",{ascending:true}).limit(1000);
+        if (cur) q=q.or(`updated_at.gt."${cur.u}",and(updated_at.eq."${cur.u}",path.gt."${cur.p}")`);
+        else if (since) q=q.gte("updated_at", new Date(since-10*60e3).toISOString());
+        const {data:page, error}=await q; if (error) { failed=true; break; }
+        data=data.concat(page||[]); if (!page || page.length<1000) break;
+        const last=page[page.length-1]; cur={u:last.updated_at, p:last.path};
+      }
+      if (failed) continue;   // nothing is marked saved unless every page arrived
+      let maxU=since; for (const r of data) { const u=Date.parse(r.updated_at)||0; if (u>maxU) maxU=u; }
+      const byId=new Map(); for (const r of data) byId.set(r.path, r); // a row fetched twice keeps its newest copy
+      let rows=[...byId.values()].map(r=>({id:r.path.split("/").pop(), ...r.data}));
       { const lids=new Set(((await LOCAL.load("m:"+c.id))||[]).map(m=>m.id)); rows=rows.filter(m=>hereOK(m, lids)); }
       if (!E2E.ready) await initPromise();
       await decryptMany(rows.flatMap(m=>[m.enc, m.penc]));
       const merged=mergeById(((await LOCAL.load("m:"+c.id))||[]).filter(m=>NATIVE_APP() || hereOK(m)), rows).slice(-5000);
       await kvSet(LOCAL.key("m:"+c.id), merged);
       for (const r of rows) { try { await saveAttachments(r); } catch {} }
-      meta[c.id]=top; await kvSet(LOCAL.key("syncmeta"), meta);
+      meta[c.id]=top; meta["u:"+c.id]=maxU; meta["t:"+c.id]=now(); await kvSet(LOCAL.key("syncmeta"), meta);
       // Only your phone says "saved": the server keeps a message until your PHONE has it. A linked computer
       // saving it must not let the server delete it before the phone picked it up.
-      if (NATIVE_APP() && (c["s_"+S.me]||0) < top) queueAck(c.id, {["s_"+S.me]: top});
+      const ackAt=Math.min(top, now());   // never claim "saved" for a time in the future (a wrong clock or a bad preview)
+      if (NATIVE_APP() && (c["s_"+S.me]||0) < ackAt) queueAck(c.id, {["s_"+S.me]: ackAt});
       LOCAL.older[c.id]=merged;
     }
   } catch {} finally { SYNCING=false; if (SYNC_AGAIN) { SYNC_AGAIN=false; syncSoon(); } }
@@ -3374,10 +3532,19 @@ function openChatStorage(x, after){
 const BK_MAGIC="CNCPT1", BK2="CNCPT2", BK_FILE="Backups/TaskMessage-chats.taskmessage";
 async function bkKey(pw, salt){ const base=await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveKey"]); return crypto.subtle.deriveKey({name:"PBKDF2", salt, iterations:250000, hash:"SHA-256"}, base, {name:"AES-GCM", length:256}, false, ["encrypt","decrypt"]); }
 async function accountBackupKey(){
-  const p="data/users/"+S.me+"/backupkey"; let d=null;
-  try { d=await store.get(p); } catch {}
-  let raw=d && d.k? Uint8Array.from(atob(d.k), c=>c.charCodeAt(0)) : null;
-  if (!raw) { raw=crypto.getRandomValues(new Uint8Array(32)); await guarded(store.set(p, {k:b64Of(raw), at:now()})); }
+  const p="data/users/"+S.me+"/backupkey";
+  // If the key can't be read right now, stop: making a new one would lock every existing backup forever.
+  const d=await store.get(p).catch(()=>{ throw new Error("Couldn't reach your backup key. Check your connection and try again."); });
+  const dec = k => Uint8Array.from(atob(k), c=>c.charCodeAt(0));
+  let raw=d && d.k? dec(d.k) : null;
+  if (!raw) {
+    raw=crypto.getRandomValues(new Uint8Array(32));
+    if (SB && S.mode==="live") {
+      // create it only if it really doesn't exist (never overwrite): if another device just made one, use that
+      const {error}=await SB.from("docs").insert({path:p, col:"data/users/"+S.me, data:{k:b64Of(raw), at:now()}});
+      if (error) { const again=await store.get(p).catch(()=>null); if (again && again.k) raw=dec(again.k); else throw sbErr(error); }
+    } else await guarded(store.set(p, {k:b64Of(raw), at:now()}));
+  }
   return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt","decrypt"]);
 }
 async function gz(bytes, dir){ if (!window.CompressionStream) return bytes; const s=new Blob([bytes]).stream().pipeThrough(dir==="d"? new DecompressionStream("gzip") : new CompressionStream("gzip")); return new Uint8Array(await new Response(s).arrayBuffer()); }
@@ -3394,6 +3561,7 @@ async function buildBackup(withMedia, onp){
     await decryptMany(rows.flatMap(m=>[m.enc, m.penc]));
     const list=[];
     for (const m of rows) {
+      if (m.deleted) { list.push({id:m.id, by:m.by, at:m.at, deleted:true, text:""}); continue; }   // a deleted message keeps no content in backups
       const r={...m}; const t=plain(m); delete r.enc; delete r.penc; delete r.pending;
       if (t===null || t===false) { if (m.enc) continue; } else r.text=t;
       if (m.penc) { const p=plainP(m); if (!p) continue; r.payload=p; }
@@ -3426,27 +3594,48 @@ async function restoreBackup(data){
   for (const [cid, list] of Object.entries(data.msgs||{})) { const merged=mergeById(list, (await LOCAL.load("m:"+cid))||[]); await kvSet(LOCAL.key("m:"+cid), merged.slice(-5000)); LOCAL.older[cid]=merged; n+=list.length; }
   for (const [vid, b64] of Object.entries(data.voice||{})) await kvSet(LOCAL.key("vd:"+vid), b64);
   for (const [path, b64] of Object.entries(data.files||{})) await kvSet(LOCAL.key("fd:"+path), fromB64(b64).buffer);
-  if (data.store && data.store.meta) { await fsLoad(); const cur=FS_.meta, have=new Set(cur.items.map(i=>i.id)), haveF=new Set(cur.folders.map(f=>f.id));
+  if (data.store && data.store.meta) { const cur=await fsLoad(), have=new Set(cur.items.map(i=>i.id)), haveF=new Set(cur.folders.map(f=>f.id));
     cur.folders.push(...(data.store.meta.folders||[]).filter(f=>!haveF.has(f.id))); cur.items.push(...(data.store.meta.items||[]).filter(i=>!have.has(i.id)));
     for (const [id, b64] of Object.entries(data.store.blobs||{})) await kvSet(fsKey("fb:"+id), fromB64(b64).buffer); await fsSave(); }
   S.msgsFor=null; openMsgs(); render(true);
   return n;
 }
 const BK_DIR = () => PLAT==="ios"? "DOCUMENTS" : "DATA";
+const BK_PREV = () => PLAT==="ios"? BK_FILE+".prev" : "TaskMessage-chats.prev";
 // Keep the backup on the phone, in the folder the phone's own iCloud / Google backup includes.
 async function keepBackupOnPhone(bytes){ const FS=NP("Filesystem"); if (!FS) return false;
   // keep the previous backup next to it, so one bad backup can never wipe out a good one
-  try { await FS.copy({from:BK_FILE, to:BK_FILE+".prev", directory:BK_DIR(), toDirectory:BK_DIR()}); } catch {}
-  await FS.writeFile({path:BK_FILE, data:b64Of(bytes), directory:BK_DIR(), recursive:true}); return true; }
+  // (on Android the spare copy goes in the cache folder, so it doesn't double the size of the phone's Google backup, which stops at 25 MB)
+  const prevDir = PLAT==="ios"? BK_DIR() : "CACHE"; // (the cache has no Backups folder, so the spare copy sits at its top level)
+  try { await FS.copy({from:BK_FILE, to:BK_PREV(), directory:BK_DIR(), toDirectory:prevDir}); } catch {}
+  await fsWriteChunked(FS, {path:BK_FILE, directory:BK_DIR()}, bytes); return true; }
+// Write a big file in pieces, so a large backup or video never has to sit in memory twice as one huge text.
+async function fsWriteChunked(FS, where, bytes){
+  const u = bytes instanceof Uint8Array? bytes : new Uint8Array(bytes); const STEP=3*1024*1024; // a multiple of 3 keeps each piece valid base64
+  if (u.length<=STEP) { await FS.writeFile({...where, data:b64Of(u), recursive:true}); return; }
+  await FS.writeFile({...where, data:b64Of(u.subarray(0,STEP)), recursive:true});
+  for (let i=STEP; i<u.length; i+=STEP) await FS.appendFile({...where, data:b64Of(u.subarray(i, Math.min(u.length, i+STEP)))});
+}
+async function dropPhoneBackup(){ const FS=NP("Filesystem"); if (!FS) return;
+  for (const [path, directory] of [[BK_FILE, BK_DIR()], [BK_FILE+".prev", BK_DIR()], ["TaskMessage-chats.prev", "CACHE"]]) { try { await FS.deleteFile({path, directory}); } catch {} } }
 async function localMsgCount(){ let n=0; for (const c of S.channels) { const l=await LOCAL.load("m:"+c.id).catch(()=>null); n+=(l&&l.length)||0; } return n; }
-async function phoneBackup(){ const FS=NP("Filesystem"); if (!FS) return null; try { const r=await FS.readFile({path:BK_FILE, directory:BK_DIR()}); return typeof r.data==="string"? fromB64(r.data) : new Uint8Array(await r.data.arrayBuffer()); } catch { return null; } }
+async function phoneBackupExists(){ const FS=NP("Filesystem"); if (!FS) return false; try { const s=await FS.stat({path:BK_FILE, directory:BK_DIR()}); return !!s && (s.size==null || s.size>0); } catch { return false; } }
+// This phone made its own backup before (kept only on this phone), so a backup here is its own, not one to restore.
+const bkMine = () => !!(ls.get("bkOk:"+S.me, false) || (S.prefs.backup||{}).last);
+async function phoneBackup(prev){ const FS=NP("Filesystem"); if (!FS) return null; try { const r=await FS.readFile(prev? {path:BK_PREV(), directory: PLAT==="ios"? BK_DIR() : "CACHE"} : {path:BK_FILE, directory:BK_DIR()}); return typeof r.data==="string"? fromB64(r.data) : new Uint8Array(await r.data.arrayBuffer()); } catch { return null; } }
+// Read the phone's backup; if it's damaged or unreadable, fall back to the spare copy kept from the time before.
+async function readPhoneBackup(bytes){ try { return await readBackup(bytes||await phoneBackup()); } catch (e) { const prev=await phoneBackup(true); if (!prev) throw e; return readBackup(prev); } }
 let BK_RUNNING=false;
 async function runBackup(onp, quiet){
-  if (BK_RUNNING) return; BK_RUNNING=true;
+  if (BK_RUNNING) return;
+  // Backing up by hand on a phone that still has a backup it never restored would replace that backup: ask first.
+  if (!quiet && NATIVE && !bkMine() && await phoneBackupExists()
+      && !confirm("This phone has a chat backup that hasn't been restored yet. Backing up now replaces it. Restore it first from Chat backup → Restore chats, or tap OK to replace it.")) return;
+  BK_RUNNING=true;
   const bk={...(S.prefs.backup||{})};
   try {
     const r=await buildBackup(bk.media!==false, onp);
-    if (await keepBackupOnPhone(r.bytes)) { bk.last=now(); bk.size=r.bytes.length; setPref("backup", bk); if (!quiet) toast("Chats backed up"); return r; }
+    if (await keepBackupOnPhone(r.bytes)) { ls.set("bkOk:"+S.me, true); bk.last=now(); bk.size=r.bytes.length; setPref("backup", bk); if (!quiet) toast("Chats backed up"); return r; }
     if (quiet) return r;
     await saveBackupFile(r.file); bk.last=now(); bk.size=r.bytes.length; setPref("backup", bk); toast("Backup saved"); return r;
   } finally { BK_RUNNING=false; }
@@ -3460,17 +3649,22 @@ async function autoBackup(){
   // Never back up a phone that has lost its chats (e.g. just signed in again) over a good backup.
   const count=await localMsgCount(); if (!count) return;
   if (bk.count && count < bk.count*0.7) return;
-  if (!bk.count && await phoneBackup()) return;   // a backup is here but we don't know how big: restore first, don't overwrite
+  if (!bk.count && !bkMine() && await phoneBackupExists()) return;   // a backup is here but we don't know how big: restore first, don't overwrite
   try { await runBackup(null, true); setPref("backup", {...(S.prefs.backup||{}), count}); } catch {}
 }
 // New phone: if the phone's backup brought a Task Message backup along, offer to restore it once.
+let RESTORE_TRY=0;
 async function offerRestore(){
   if (!NATIVE || S.mode!=="live" || Date.now()-(ls.get("bkSkip:"+S.me,0)||0) < 3*864e5) return;
-  const bytes=await phoneBackup(); if (!bytes) return;
-  const have=(await Promise.all(S.channels.slice(0,20).map(c=>LOCAL.load("m:"+c.id)))).some(l=>l && l.length);
-  if (have) return;
+  // cheap checks first: this phone's own backup, or already offered (restoring only adds messages, so it's safe even if some have arrived)
+  if (bkMine() || ls.get("bkOffered:"+S.me, false) || document.querySelector(".ntsheet")) return;
+  // don't cover sign-up screens: ask again a little later
+  if (document.querySelector("body > .overlay.onboard")) { if (RESTORE_TRY++<10) setTimeout(()=>offerRestore().catch(()=>{}), 8000); return; }
+  if (!(await phoneBackupExists())) return;   // only checks the file is there; it's read when you tap Restore
+  if (ls.get("bkOffered:"+S.me, false) || document.querySelector(".ntsheet")) return;
+  ls.set("bkOffered:"+S.me, true);
   sheet("Restore your chats?", (draw, close)=>[h("p",{class:"note", style:"margin:0 4px"}, "A backup of your chats was found on this phone. Restore your messages, photos and voice notes?"),
-    h("button",{class:"primary wide", onclick:async()=>{ close(); toast("Restoring…"); try { const n=await restoreBackup(await readBackup(bytes)); toast(n+" messages restored"); } catch { toast("Couldn't restore the backup."); } }}, "Restore"),
+    h("button",{class:"primary wide", onclick:async()=>{ close(); toast("Restoring…"); try { const n=await restoreBackup(await readPhoneBackup()); ls.set("bkOk:"+S.me, true); toast(n+" messages restored"); } catch { toast("Couldn't restore the backup."); } }}, "Restore"),
     h("button",{class:"ghost wide", onclick:()=>{ ls.set("bkSkip:"+S.me, Date.now()); close(); }}, "Skip")]);
 }
 // ---- Getting your chats back from the other people in them (and from your linked computer) ----
@@ -3505,7 +3699,7 @@ function answerRestores(chans){
 }
 async function sendRestore(c, uid){
   let rows=(await LOCAL.load("m:"+c.id).catch(()=>null))||[]; if (S.msgCache[c.id]) rows=mergeById(rows, S.msgCache[c.id]);
-  rows=rows.filter(m=>m && m.id && !m.hist && !m.pending && !m._fast && (!m.enc || (m.enc.keys||[]).some(x=>x.u===uid)))
+  rows=rows.filter(m=>m && m.id && !m.hist && !m.pending && !m._fast && !m.deleted && (!m.enc || (m.enc.keys||[]).some(x=>x.u===uid)))
     .map(m=>{ const r={...m}; delete r.local; delete r.prog; delete r.pending; delete r._fast; return r; }).slice(-3000);
   if (!rows.length) return;
   const per=200, n=Math.ceil(rows.length/per);
@@ -3518,7 +3712,14 @@ function watchRestores(){
     for (const d of docs) {
       if (!d || !d.cid || !Array.isArray(d.rows)) continue;
       const have=(await LOCAL.load("m:"+d.cid).catch(()=>null))||[];
-      const known=new Set(have.map(m=>m.id)); const fresh=d.rows.filter(m=>m && m.id && !known.has(m.id)).map(m=>({...m}));
+      const known=new Set(have.map(m=>m.id)); let fresh=d.rows.filter(m=>m && m.id && !known.has(m.id)).map(m=>({...m}));
+      // Copies sent by someone else are only accepted for messages that person wrote themselves (a copy of
+      // a third person's message can't be proven genuine). Your own devices (from = you) are trusted.
+      // The server already guarantees "from" is really the sender and that they share this chat with you.
+      if (d.from!==S.me) {
+        const ch=S.channels.find(c=>c.id===d.cid);
+        fresh = (!ch || !(ch.members||[]).includes(d.from))? [] : fresh.filter(m=>m.by===d.from);
+      }
       if (fresh.length) {
         const merged=mergeById(fresh, have).slice(-5000); await kvSet(LOCAL.key("m:"+d.cid), merged); LOCAL.older[d.cid]=merged; RESTORED+=fresh.length;
         if (S.msgsFor===d.cid) { S.msgsFor=null; openMsgs(); }
@@ -3535,7 +3736,8 @@ function openBackup(){
     const last=bk.last? new Date(bk.last).toLocaleString([], {dateStyle:"medium", timeStyle:"short"}) : "Never";
     const where = !NATIVE? "Your backup is saved as a file you keep in Files, iCloud Drive or Google Drive." :
       PLAT==="ios"? "Your chats are backed up on this iPhone and go along with your iPhone's iCloud Backup, so they come back when you sign in on a new iPhone. Make sure iCloud Backup is on in the iPhone's Settings → your name → iCloud → iCloud Backup." :
-      "Your chats are backed up on this phone and go along with your phone's Google backup, so they come back when you sign in on a new phone. Make sure Backup by Google One is on in the phone's Settings → Google → Backup.";
+      "Your chats are backed up on this phone and go along with your phone's Google backup, so they come back when you sign in on a new phone. Make sure Backup by Google One is on in the phone's Settings → Google → Backup."
+      + ((bk.size||0) > 24e6? " Your backup is now bigger than the 25 MB Google keeps for each app, so it won't move to a new phone by itself. Turn off “Include photos and videos” below to make it smaller." : "");
     return [
       h("div",{class:"bkhero"}, h("span",{class:"bkic"}, svg(ICF.lock)), h("p",{class:"note", style:"margin:0"}, where)),
       h("div",{class:"ulist sgroup"},
@@ -3546,7 +3748,7 @@ function openBackup(){
       busy? h("div",{class:"bkbusy"}, h("span",{class:"spin dark"}), busy) :
       h("button",{class:"primary wide", onclick:async()=>{ busy="Backing up…"; draw(); try { await runBackup(t=>{ busy=t; draw(); }); } catch (e) { if (!(e && e.name==="AbortError")) toast("Couldn't back up. Check your connection."); } busy=""; draw(); }}, "Back up now"),
       h("button",{class:"ghost", style:"align-self:center", onclick:async()=>{
-        if (NATIVE) { const bytes=await phoneBackup(); if (bytes) { busy="Restoring…"; draw(); try { const n=await restoreBackup(await readBackup(bytes)); toast(n+" messages restored"); } catch { toast("Couldn't restore the backup."); } busy=""; draw(); return; } }
+        if (NATIVE) { const bytes=await phoneBackup(); if (bytes) { busy="Restoring…"; draw(); try { const n=await restoreBackup(await readPhoneBackup(bytes)); ls.set("bkOk:"+S.me, true); toast(n+" messages restored"); } catch { toast("Couldn't restore the backup."); } busy=""; draw(); return; } }
         const inp=h("input",{type:"file", style:"position:fixed;left:-9999px;opacity:0", onchange:async e=>{ const f=e.target.files&&e.target.files[0]; inp.remove(); if (!f) return;
           const go=async pw=>{ busy="Restoring…"; draw(); try { const n=await restoreBackup(await readBackup(f, pw)); busy=""; draw(); toast(n+" messages restored"); } catch (err) { busy=""; draw();
             const m=err && err.message; if (m==="needpw") { askPassword(false, go); return; }
@@ -3554,7 +3756,7 @@ function openBackup(){
           go(); }});
         document.body.append(inp); inp.click(); }}, svg(IC.arrow), "Restore chats"),
       NATIVE? h("div",{class:"ulist sgroup"}, h("button",{class:"srow pick", onclick:async()=>{ const n=await requestRestore(true); toast(n? "Asked your contacts and your computer for "+n+(n===1?" chat":" chats")+". They arrive as their apps open." : "No chats to restore"); }},
-        h("span",{class:"sic"}, svg(IC.chat)), h("span",{class:"stx"}, h("b",{}, "Get chats back from my contacts"), h("span",{}, "The people you chat with, and your linked computer, send you their copies, end-to-end encrypted")), svg(IC.arrow))) : ""
+        h("span",{class:"sic"}, svg(IC.chat)), h("span",{class:"stx"}, h("b",{}, "Get chats back from my contacts"), h("span",{}, "The people you chat with, and your linked computer, send you their copies, encrypted")), svg(IC.arrow))) : ""
     ];
   });
 }
@@ -3562,7 +3764,7 @@ function openBackup(){
 async function saveBackupFile(f){
   const FS=NP("Filesystem"), SH=NP("Share");
   if (FS && SH) {
-    const w=await FS.writeFile({path:f.name, data:b64Of(await f.arrayBuffer()), directory:"CACHE"});
+    await fsWriteChunked(FS, {path:f.name, directory:"CACHE"}, await f.arrayBuffer()); const w=await FS.getUri({path:f.name, directory:"CACHE"});
     try { await SH.share({title:"Task Message backup", files:[w.uri], dialogTitle:"Save your backup"}); }
     catch (e) { if (/cancel/i.test(String(e && (e.message||e)))) { const err=new Error("cancel"); err.name="AbortError"; throw err; } throw e; }
     return;
@@ -3646,7 +3848,7 @@ function memberMenu(c, id, x, y, redraw){
   scrim.append(h("div",{class:"popmenu", role:"menu", style:`left:${x}px;top:${y}px`},
     h("button",{onclick:go(()=>{ const ci=document.getElementById("chatinfo"); if (ci) ci.remove(); createChannel("", [S.me,id], "dm"); })}, svg(IC.chat), "Message "+nm.split(" ")[0]),
     d.phone? h("button",{onclick:go(()=>{ location.href=telHref(d.phone); })}, svg(IC.phone), "Call "+d.phone) : "",
-    admin===S.me && c.kind!=="task"? h("button",{class:"dangerrow", onclick:go(async()=>{ await guarded(store.update("channels/"+c.id, {members:(c.members||[]).filter(x=>x!==id)})).catch(()=>{}); toast(nm+" removed"); setTimeout(redraw, 300); })}, svg(IC.x), "Remove "+nm.split(" ")[0]) : ""));
+    admin===S.me && c.kind!=="task"? h("button",{class:"dangerrow", onclick:go(async()=>{ try { await guarded(store.update("channels/"+c.id, {members:(c.members||[]).filter(x=>x!==id)})); } catch { return; } toast(nm+" removed"); setTimeout(redraw, 300); })}, svg(IC.x), "Remove "+nm.split(" ")[0]) : ""));
   document.body.append(scrim);
 }
 function addGroupMembers(c, redraw){
@@ -3710,7 +3912,7 @@ async function nativeInit(){
   if (!NATIVE) return;
   document.documentElement.classList.add("native", "plat-"+PLAT);
   const kb=NP("Keyboard");
-  if (kb) { try { kb.setAccessoryBarVisible && kb.setAccessoryBarVisible({isVisible:false}); } catch {}
+  if (kb) { if (PLAT==="ios" && kb.setAccessoryBarVisible) Promise.resolve(kb.setAccessoryBarVisible({isVisible:false})).catch(()=>{});
     if (PLAT==="ios") {  // the keyboard floats over the app; we move things up ourselves (see "keyboard" below)
       KB.native=true; document.documentElement.classList.add("kb-anim");
       kb.addListener("keyboardWillShow", info=>setKb(info && info.keyboardHeight || 0));
@@ -3720,15 +3922,50 @@ async function nativeInit(){
     kb.addListener("keyboardDidHide", ()=>unpan()); }
   const app=NP("App");
   if (app) app.addListener("appStateChange", ({isActive})=>{ if (isActive && S.inThread && S.view==="chats") { markRead(); scheduleRender(); } if (!isActive) { iconBadge(); autoBackup(); } });
+  // Android back button / back gesture: go back one step inside the app; only leave the app from the main screen.
+  if (app && PLAT==="android") app.addListener("backButton", ()=>{ if (!androidBack()) { if (app.minimizeApp) Promise.resolve(app.minimizeApp()).catch(()=>{}); else app.exitApp(); } });
   setTimeout(()=>{ offerRestore().catch(()=>{}); }, 6000);
   setTimeout(()=>{ autoBackup(); }, 45000);
-  const sb=NP("SystemBars"); const dark=matchMedia("(prefers-color-scheme: dark)").matches;
-  if (sb) { try { sb.setStyle({style: "DEFAULT"}); } catch {} }
-  void dark;
-
+  applyBars();
+  try { matchMedia("(prefers-color-scheme: dark)").addEventListener("change", ()=>applyBars()); } catch {}
+}
+function androidBack(){
+  // 0) a voice note being recorded: Back cancels it (the microphone is turned off right away)
+  if (REC || S.rec) { stopRec(true); return true; }
+  // the theme studio (My theme) closes first
+  if (window.Look && Look.isOpen()) { Look.close(); return true; }
+  // 1) whatever is on top (a sheet, menu, photo viewer, call screen or settings page) closes the way its own button would
+  const layers=[...document.querySelectorAll("body > .overlay, body > .scrim")].filter(el=>getComputedStyle(el).display!=="none");
+  const top=layers[layers.length-1];
+  if (top) {
+    // call screen: Back works like End / Decline, so the other person stops ringing and it doesn't pop back up
+    if (top.id==="callui") { const end=top.querySelector(".round.end"); if (end) end.click(); else closeCallUI(); return true; }
+    const btn=top.querySelector('[aria-label="Close"], [aria-label="Back"], [aria-label="Cancel"]');
+    // sign-in, profile, contacts and tour screens are steps you must finish: Back goes back a step if there is one,
+    // skips the tour, and otherwise just leaves the app (never removes the screen)
+    if (top.classList.contains("onboard")) {
+      if (btn) { btn.click(); return true; }
+      const skip=top.querySelector(".tskip") || (top.id==="findc"? top.querySelector(".oblink") : null); if (skip) { skip.click(); return true; }
+      return false;
+    }
+    if (btn) btn.click(); else if (top.classList.contains("scrim")) top.click(); else top.remove();
+    return true;
+  }
+  if (S.emojiOpen || S.actFor || S.emojiFor) { S.emojiOpen=false; S.actFor=null; S.emojiFor=null; render(true); return true; }
+  if (S.selecting) { S.selecting=false; S.sel=[]; render(true); return true; }
+  if (S.openTask) { S.openTask=null; S.draftTask=null; render(); return true; }
+  if (S.editing || S.replyTo) { S.editing=null; S.replyTo=null; render(true); return true; }
+  if (S.newFlow) { closeFlow(); return true; }
+  if (S.dial && S.dial.on) { S.dial.on=false; render(); return true; }
+  if (S.view==="files" && S.fdir) { const pb=document.querySelector(".pageback"); if (pb) pb.click(); else { S.fdir=null; render(); } return true; }
+  if (S.inThread && S.view==="chats") { goBackToList(); return true; }
+  if (S.view==="team") { openSettings(); return true; }   // the team page is opened from Settings
+  if (S.view && S.view!=="chats") { S.view="chats"; ls.set("view","chats"); render(); return true; }
+  return false;
 }
 async function pushRegister(){
-  const fm=NP("FirebaseMessaging"); if (!fm || PUSH_READY || S.mode!=="live") return;
+  const fm=NP("FirebaseMessaging"); if (!fm) { if (NATIVE) { S.pushState="na"; scheduleRender(); } return; }
+  if (PUSH_READY || S.mode!=="live") return;
   PUSH_READY=true;
   try {
     if (PLAT==="android" && fm.createChannel) {
@@ -3809,7 +4046,9 @@ function openDeleteAccount(){
         if (!SB) { scrim.remove(); toast("This is the test version — nothing to delete."); return; }
         try { const {error}=await SB.functions.invoke("delete-account", {body:{confirm:true}}); if (error) throw error; }
         catch (err) { scrim.remove(); toast("Couldn't delete your account. Try again."); return; }
+        // Everything on this device goes too: the saved chat history and the phone backup.
         try { localStorage.clear(); } catch {}
+        clearLocalCopy(); await dropPhoneBackup().catch(()=>{});
         await signOut();
       }}, "Delete"))));
   draw(); document.body.append(scrim); setTimeout(()=>{ const i=$("#del-confirm"); if (i) i.focus(); }, 50);
@@ -3910,7 +4149,8 @@ function render(keepComposer){
   else app.append(renderTeam());
   if (S.openTask) app.append(renderDrawer()); else LAST_DRAWER=null;
 
-  const nta=$("#composer"); if (nta){ nta.value = S.editing? (plain(S.msgs.find(m=>m.id===S.editing))||"") : draft; if (!nta.classList.contains("kbkeep")) autoGrow(nta); nta.closest(".crow")?.classList.toggle("has-text", !!nta.value.trim() || !!S.editing || !!(S.vdraft && S.vdraft.cid===S.active)); if (hadFocus||S.editing||S.replyTo) nta.focus(); }
+  // The original text is put in the box once, when editing starts; after that the person's changes are kept.
+  const nta=$("#composer"); if (nta){ if (S.editing && EDIT_SEED!==S.editing) { EDIT_SEED=S.editing; nta.value=plain(S.msgs.find(m=>m.id===S.editing))||""; } else { if (!S.editing) EDIT_SEED=null; nta.value=draft; } if (!nta.classList.contains("kbkeep")) autoGrow(nta); nta.closest(".crow")?.classList.toggle("has-text", !!nta.value.trim() || !!S.editing || !!(S.vdraft && S.vdraft.cid===S.active)); if (hadFocus||S.editing||S.replyTo) nta.focus(); }
   syncChatBars(); const ns=$("#stream"); if (ns){ if (scrollDown||atBottom) ns.scrollTop=ns.scrollHeight; else ns.scrollTop=prevScroll; scrollDown=false; }
   if ($("#list")) $("#list").scrollTop=listScroll;
   if (boardScroll && $("#board")) { $("#board").scrollLeft=boardScroll[0]; $("#board").scrollTop=boardScroll[1]; }
@@ -3951,7 +4191,7 @@ function listChildren(){
   const subMatch = new Set(chans.filter(isSub).map(c=>c.parent));
   const top = chatFilter(S.channels.filter(c => !isSub(c) && (chans.includes(c) || subMatch.has(c.id))), q);
   const act = c => Math.max((c.last&&c.last.at)||c.at||0, ...subsOf(c.id).map(x=>(x.last&&x.last.at)||x.at||0));
-  for (let i=top.length-1; i>=0; i--) { const cl=(S.nt.cleared||{})[top[i].id]; if (cl && act(top[i])<=cl && top[i].id!==S.active) top.splice(i,1); }
+  for (let i=top.length-1; i>=0; i--) { const cl=(S.nt.cleared||{})[top[i].id]; if (cl && act(top[i])<=cl && !viewing(top[i].id)) top.splice(i,1); }
   top.sort((a,b)=>act(b)-act(a));
   const pinned=S.pins.map(id=>top.find(c=>c.id===id)).filter(Boolean);
   const rest=top.filter(c=>!S.pins.includes(c.id));
@@ -4034,19 +4274,22 @@ const SEEN_MSG=new Set(); let SPINE_CHAT=null;
 function buildSpine(c){
   const spine=h("div",{class:"spine"});
   const sameChat=SPINE_CHAT===c.id; SPINE_CHAT=c.id;
-  if (E2E.ready) spine.append(h("div",{class:"e2enote"}, svg(ICF.lock), "End-to-end encrypted"));
+  if (E2E.ready) spine.append(h("div",{class:"e2enote"}, svg(ICF.lock), "Messages are encrypted"));
   const all=msgsFor(c.id); const from=Math.max(0, all.length-S.msgLimit);
   if (from>0) spine.append(h("button",{class:"loadmore", onclick:e=>{ e.stopPropagation(); const st=$("#stream"); const h0=st.scrollHeight; S.msgLimit+=150; patchThread($(".chatmain")); st.scrollTop=st.scrollHeight-h0; }}, "Load earlier messages"));
-  let lastDay=null, lastBy=null, lastAt=0; SPINE_BUILD++;
+  let lastDay=null, lastBy=null, lastAt=0, prevEl=null; SPINE_BUILD++;
   for (let i=from; i<all.length; i++) { const m=all[i];
     const dk=dayKey(m.at); if (dk!==lastDay){ spine.append(h("div",{class:"day"}, fmtDay(m.at))); lastDay=dk; lastBy=null; }
     const ud=unreadDivider(all, i, c); if (ud) { spine.append(ud); lastBy=null; }
     const cont = lastBy===m.by && m.at-lastAt<5*60000 && !m.taskId; lastBy=m.by; lastAt=m.at;
     const el=renderMsg(m, cont, c);
+    if (cont && prevEl) prevEl.classList.add("more");   // the one before is joined to this one: no tail, flat corner (iMessage grouping)
+    prevEl=el;
     if (sameChat && !SEEN_MSG.has(m.id) && (m.at||0)>=(CHAT_OPENED[c.id]||0)) el.classList.add("fresh");
     SEEN_MSG.add(m.id); spine.append(el);
   }
-  spine.append(h("div",{class:"msg typingrow", id:"typingrow", hidden:true}, h("div",{class:"who tyname"}), h("div",{class:"brow"}, h("div",{class:"strip tybub"}, h("span",{class:"dots"}, h("i"), h("i"), h("i")), h("span",{class:"tymic"}, svg(IC.mic))))));
+  const ty=typText(c.id);   // already showing before this redraw: stay put, no replayed animation
+  spine.append(h("div",{class:"msg typingrow"+(c.kind!=="dm"?" ingrp":"")+(ty?" still":""), id:"typingrow", hidden:!ty, "aria-live":"polite"}, h("div",{class:"who tyname"}), h("div",{class:"brow"}, h("span",{class:"tyav", "aria-hidden":"true"}), h("div",{class:"strip tybub", "aria-hidden":"true"}, h("span",{class:"dots"}, h("i"), h("i"), h("i")), h("span",{class:"tymic"}, svg(IC.mic))))));
   return spine;
 }
 function renderMsg(m, cont, chan){
@@ -4054,7 +4297,8 @@ function renderMsg(m, cont, chan){
   const ch=chan||S.channels.find(c=>c.id===S.active)||{}; const sel=S.selecting && S.sel.includes(m.id); const rich=m.kind==="media"||m.kind==="contact"||m.kind==="location"; const pl=rich? plainP(m) : null;
   const el = h("div",{style:mine?null:`--tint:${(S.people[m.by]&&S.people[m.by].color)||colorFor(m.by)}`, class:`msg${mine?" mine":""}${cont?" cont":""}${task?" knotted":""}${m.pending?" pending":""}${rich?" rich k-"+m.kind:""}${S.justTied===m.id?" justtied":""}${S.selecting?" selmode":""}${sel?" selected":""}`, id:"msg-"+m.id, onclick:e=>{ if (S.selecting && !m.deleted){ e.stopPropagation(); toggleSel(m.id); } }});
   if (S.selecting) el.append(h("span",{class:"selck"}, sel? svg(ICF.check):""));
-  if (!mine && ch.kind!=="dm") { el.classList.add("ingrp"); if (!cont) el.append(h("button",{class:"mav", tabindex:"-1", "aria-label":"Message "+nameOf(m.by).replace(/^Example:\s*/,""), onclick:e=>{ e.stopPropagation(); if (!S.selecting && m.by!==S.me) ensureDM(m.by).then(cid=>{ if (cid) selectChannel(cid); }); }}, avatar(m.by, "mavi"))); }
+  let mav=null;
+  if (!mine && ch.kind!=="dm") { el.classList.add("ingrp"); mav=(h("button",{class:"mav", tabindex:"-1", "aria-label":"Message "+nameOf(m.by).replace(/^Example:\s*/,""), onclick:e=>{ e.stopPropagation(); if (!S.selecting && m.by!==S.me) ensureDM(m.by).then(cid=>{ if (cid) selectChannel(cid); }); }}, avatar(m.by, "mavi"))); }
   if (!cont && !mine && ch.kind!=="dm") el.append(h("div",{class:"who"}, nameOf(m.by).replace(/^Example:\s*/,"")));
   const strip = h("div",{class:"strip", tabindex:"0", "aria-label":"Message. Hold for options, swipe right to reply, swipe left to make a task", onkeydown:e=>{ if (e.key==="Enter"){ e.preventDefault(); holdMenu(m, e.currentTarget); } }});
   if (m.fwd) strip.append(h("div",{class:"fwdlabel"}, svg(m.fwd>=5? ICF.fwd2 : ICF.fwd), m.fwd>=5? "Forwarded many times" : "Forwarded"));
@@ -4066,12 +4310,16 @@ function renderMsg(m, cont, chan){
     strip.classList.add("rstrip");
     if (pl===null) strip.append(h("span",{class:"tx locked"},"🔒 …")); else if (pl===false) strip.append(h("span",{class:"tx locked"}, LOCKED));
     else if (m.kind==="media") strip.append(renderMedia(m, pl)); else if (m.kind==="contact") strip.append(renderContactCard(pl)); else strip.append(renderLocation(pl));
-    const cap=plain(m); if (cap) strip.append(h("span",{class:"tx mcap"}, richText(cap)));
+    const cap=plain(m);
+    // photos and videos stand on their own, like iMessage: no bubble around them, the caption in its own bubble underneath
+    const pics = m.kind==="media" && pl && pl.items && pl.items.length && pl.items[0].t!=="file";
+    if (pics) { el.classList.add("pics"); if (cap) strip.append(h("div",{class:"mcapb"}, h("span",{class:"tx mcap"}, richText(cap)))); }
+    else if (cap) strip.append(h("span",{class:"tx mcap"}, richText(cap)));
   }
   else { const tx=shown(m); strip.append(h("span",{class:"tx"+(plain(m)===false?" locked":"")}, plain(m)? richText(tx) : tx)); }
-  strip.append(h("span",{class:"mt"}, isStar(m)? h("span",{class:"mstar", title:"Starred"}, svg(ICX.star)) : "", m.edited? "edited · ":"", fmtTime(m.at), ticks(m, ch)));
+  (strip.querySelector(".mcapb")||strip).append(h("span",{class:"mt"}, isStar(m)? h("span",{class:"mstar", title:"Starred"}, svg(ICX.star)) : "", m.edited? "edited · ":"", fmtTime(m.at), ticks(m, ch)));
   el.append(h("span",{class:"swi swi-r","aria-hidden":"true"}, svg(IC.reply)));
-  el.append(h("div",{class:"brow"}, strip,
+  el.append(h("div",{class:"brow"}, mav||"", strip,
     !m.deleted && !m.pending && !S.selecting && S.canWrite && plain(m)!==false? h("button",{class:"fwdbtn", title:"Forward", "aria-label":"Forward message", onclick:e=>{ e.stopPropagation(); forwardMenu(m); }}, svg(ICF.fwd)) : "",
     !m.deleted && !S.selecting && S.canWrite? h("button",{class:"mchev", title:"Options", "aria-label":"Message options", onclick:e=>{ e.stopPropagation(); const st=e.currentTarget.closest(".msg"); holdMenu(m, st && st.querySelector(".strip")); }}, svg(ICF.chev)) : ""));
   if (!m.pending) attachGestures(el, strip, m);
@@ -4292,7 +4540,7 @@ function openNote(id, seed){
         tool(IC.pin, n.pinned? "Unpin":"Pin", ()=>{ n.pinned=!n.pinned; dirty=true; save(); draw(); }, n.pinned),
         tool(ICN.label, "Labels", ()=>pickNoteLabels(n, ()=>{ dirty=true; save(); draw(); })),
         tool(ICF.copy, "Copy", ()=>copyNote(n)),
-        navigator.share? tool(ICN.share, "Share", ()=>navigator.share({text:[n.title,n.text].filter(Boolean).join("\n")}).catch(()=>{})) : "",
+        (navigator.share || NP("Share"))? tool(ICN.share, "Share", ()=>shareText([n.title,n.text].filter(Boolean).join("\n"))) : "",
         h("span",{class:"grow"}),
         old? tool(IC.trash, "Delete note", ()=>{ dirty=false; clearTimeout(timer); closeIt(); dropNote(n); }) : ""),
       n.edited? h("p",{class:"nedited"}, "Edited "+whenLabel(n.edited)) : ""];
@@ -4413,7 +4661,7 @@ function renderTeam(){
   w.append(h("div",{class:"bhead flat toprow"}, h("button",{class:"iconbtn", title:"Back", "aria-label":"Back to settings", onclick:openSettings}, svg(IC.back)),
     h("div",{class:"bt"}, h("h1",{class:"h1"}, tm? tm.name : "Team"), tm? h("span",{class:"teamname"}, `${(tm.members||[]).length} member${(tm.members||[]).length===1?"":"s"} · ${tm.visibility==="assigned"? "each sees only their tasks" : "everyone sees all tasks"}`) : ""),
     h("span",{class:"grow"}),
-    ts.length>1? h("select",{class:"inp teamsel", "aria-label":"Switch team", onchange:e=>{ S.teamId=e.target.value; ls.set("teamId",S.teamId); render(); }}, ts.map(t=>h("option",{value:t.id, selected:tm&&t.id===tm.id}, t.name))) : "",
+    ts.length>1? h("select",{class:"inp teamsel", "aria-label":"Switch team", onchange:e=>{ S.teamId=e.target.value; ls.set("teamId",S.teamId); applyStages(); render(); }}, ts.map(t=>h("option",{value:t.id, selected:tm&&t.id===tm.id}, t.name))) : "",
     tm && tm.owner===S.me? h("button",{class:"iconbtn", "aria-label":"Team settings", title:"Team settings", onclick:openTeamSettings}, svg(ICF.gear)) : "",
     S.canWrite? h("button",{class:"iconbtn", "aria-label":"Create another team", title:"Create another team", onclick:openTeamCreate}, svg(IC.plus)) : "", profBtn()));
   if (!tm) { w.append(h("div",{class:"empty"}, h("div",{class:"bigmic"}, svg(ICF.all)), h("h2",{},"Create a team"))); if (S.canWrite) w.append(h("button",{class:"fab vfab", "aria-label":"Create a team", title:"Create a team", onclick:openTeamCreate}, svg(ICF.personplus))); return w; }
@@ -4450,7 +4698,7 @@ function peoplePicker(title, candidates, onDone, opts={}){
     const n=$("#pp-name"); if (n && document.activeElement!==n && opts.askName && !name) n.focus(); };
   draw(); document.body.append(scrim);
 }
-function openTeamCreate(){ peoplePicker("New team", S.team.filter(id=>id!==S.me), async (ids, name)=>{ const id="tm"+now().toString(36)+uidShort().slice(0,3); await guarded(store.set("teams/"+id, {name, owner:S.me, members:[S.me, ...ids], visibility:"all", at:now()})); S.teamId=id; ls.set("teamId",id); toast("Team created"); render(); }, {askName:true}); }
+function openTeamCreate(){ peoplePicker("New team", S.team.filter(id=>id!==S.me), async (ids, name)=>{ const id="tm"+now().toString(36)+uidShort().slice(0,3); await guarded(store.set("teams/"+id, {name, owner:S.me, members:[S.me, ...ids], visibility:"all", at:now()})); S.teamId=id; ls.set("teamId",id); applyStages(); toast("Team created"); render(); }, {askName:true}); }
 async function removeMember(id){ const tm=curTeam(); await guarded(store.update("teams/"+tm.id, {members:(tm.members||[]).filter(x=>x!==id)})); toast(nameOf(id).replace(/^Example:\s*/,"")+" removed"); }
 function openTeamSettings(){
   const tm=curTeam(); let name=tm.name, vis=tm.visibility||"all";
@@ -4469,6 +4717,7 @@ function openTeamSettings(){
 function openTask(id){
   const t=S.tasks.find(x=>x.id===id); if (!t || !canSeeTask(t)) return;
   S.openTask=id; S.draftTask={files:(t.files||[]).slice(), subtasks:(t.subtasks||[]).map(x=>({...x})), title:t.title, notes:t.notes||"", status:t.status||"todo", assignee:t.assignee||"", due:t.due||"", priority:t.priority||"normal", repeat:t.repeat||"", list:t.list||"", channel:t.channel, fromMsg:t.fromMsg, fromText:t.fromText, fromBy:t.fromBy};
+  S.taskBase=JSON.parse(JSON.stringify(S.draftTask)); // what the drawer started from: only fields you change are saved
   S.actFor=null; S.confirmDel=false; render();
 }
 let LAST_DRAWER=null;
@@ -4490,7 +4739,7 @@ function keepCaretInView(t){
 function renderDrawer(){
   const isNew = S.openTask==="new"; const t = isNew? null : S.tasks.find(x=>x.id===S.openTask);
   if (!isNew && !t) { S.openTask=null; return h("span"); }
-  const d=S.draftTask; const ro=!S.canWrite; if (!STATUSES.some(s=>s.id===d.status)) d.status=STATUSES[0].id; const stc=(STATUSES.find(s=>s.id===d.status)||STATUSES[0]).c;
+  const d=S.draftTask; const ro=!S.canWrite; /* a stage this board doesn't have is shown as the first column but never changed or saved */ const stc=(STATUSES.find(s=>s.id===d.status)||STATUSES[0]).c;
   const close=()=>{ const el=$("#drawer"); const done=()=>{ S.openTask=null; S.draftTask=null; render(); }; if (el && window.innerWidth<=860) { el.classList.add("leaving"); setTimeout(done, 200); } else done(); };
   const opening=LAST_DRAWER!==S.openTask; LAST_DRAWER=S.openTask;
   const dr=h("aside",{class:"drawer td2"+(opening?" enter":""), id:"drawer", style:`--c:${stc}`, "aria-label":"Task", onkeydown:e=>{ if (e.key==="Escape") close(); }});
@@ -4869,12 +5118,17 @@ const REPEATS=[["","Doesn't repeat"],["daily","Every day"],["weekdays","Every we
 const repeatName = r => (REPEATS.find(x=>x[0]===r)||REPEATS[0])[1];
 function nextDue(due, rep){
   const today=new Date(); today.setHours(12,0,0,0); let d=due? new Date(due+"T12:00") : new Date(today);
-  const step=()=>{ if (rep==="daily") d.setDate(d.getDate()+1); else if (rep==="weekdays") { do d.setDate(d.getDate()+1); while (d.getDay()===0 || d.getDay()===6); } else if (rep==="weekly") d.setDate(d.getDate()+7); else d.setMonth(d.getMonth()+1); };
+  const step=()=>{ if (rep==="daily") d.setDate(d.getDate()+1); else if (rep==="weekdays") { do d.setDate(d.getDate()+1); while (d.getDay()===0 || d.getDay()===6); } else if (rep==="weekly") d.setDate(d.getDate()+7); else monthStep(); };
+  // Monthly keeps the original day, or the month's last day when it's shorter (Jan 31 → Feb 28 → Mar 31).
+  const day0=d.getDate(); let mi=0;
+  function monthStep(){ mi++; const base=due? new Date(due+"T12:00") : new Date(today); const y=base.getFullYear(), m=base.getMonth()+mi; const last=new Date(y, m+1, 0, 12).getDate(); d=new Date(y, m, Math.min(day0, last), 12); }
   step(); let guard=0; while (d<=today && guard++<800) step();
   return isoLocal(d);
 }
+const REPEATED=new Set(); // each finished task makes its next repeat only once, however it was marked done
 function afterDone(t){
-  if (!t) return;
+  if (!t || (t.id && REPEATED.has(t.id))) return;
+  if (t.id) REPEATED.add(t.id);
   if (t.repeat && REPEATS.some(r=>r[0]===t.repeat)) {
     const due=nextDue(t.due, t.repeat), id="t"+now().toString(36)+uidShort().slice(0,3);
     saveTaskFast(id, {title:t.title, notes:t.notes||"", status:STATUSES[0].id, assignee:t.assignee||"", due, priority:t.priority||"normal", repeat:t.repeat, channel:t.channel||"", team:t.team||"", createdBy:S.me, at:now(),
@@ -5004,14 +5258,14 @@ function openLinkedDevices(){
     return [
       h("div",{class:"ldhero"},
         h("div",{class:"ldart", "aria-hidden":"true"}, svg('<rect x="2.500" y="4" width="15" height="10.500" rx="1.600"/><path d="M6.500 18h7M10 14.500V18"/><rect x="15.500" y="9" width="6" height="11" rx="1.400"/><path d="M18.500 17.600h.01"/>')),
-        h("p",{class:"ldsub"}, "Use Task Message on your computer. Messages are end-to-end encrypted, and only new messages show there."),
+        h("p",{class:"ldsub"}, "Use Task Message on your computer. Messages are encrypted, and only new messages show there."),
         h("button",{class:"ldbtn", onclick:()=>{ if (!NATIVE_APP() && window.innerWidth>860) { toast("Use your phone to scan the code on this screen"); return; } openLinkScanner(()=>{ openLinkedDevices.loaded=false; load(draw); }); }}, "Link a device")),
       list.length? h("div",{class:"seg-label"}, "Device status") : "",
       list.length? h("div",{class:"ulist sgroup"}, list.map(([id,d])=>h("button",{class:"srow pick lditem", onclick:()=>confirmUnlink(id, d, ()=>{ delete devices[id]; draw(); })},
           h("span",{class:"ldic"}, svg('<rect x="3" y="4.500" width="18" height="12" rx="1.800"/><path d="M8 20h8M12 16.500V20"/>')),
           h("span",{class:"stx"}, h("b",{}, (d.name||"Computer")+(id===here? " (this computer)" : "")), h("small",{}, seenText(d.seen||d.at))),
           svg(IC.arrow)))) : "",
-      h("p",{class:"note ldnote"}, svg(ICF.lock), " Your personal messages are end-to-end encrypted on all your devices.")
+      h("p",{class:"note ldnote"}, svg(ICF.lock), " Your personal messages are encrypted on all your devices.")
     ];
   }, {onClose:()=>{ unsub=true; openLinkedDevices.loaded=false; }});
 }
@@ -5033,10 +5287,11 @@ async function openLinkScanner(onDone){
     h("div",{class:"lstop"}, h("button",{class:"iconbtn lsx", "aria-label":"Close", onclick:close}, svg(IC.x||'<path d="M6 6l12 12M18 6L6 18"/>')), h("b",{}, "Scan QR code")),
     h("div",{class:"lsbot"}, msg, h("p",{class:"lshint"}, "On your computer, open the Task Message website to see the code.")));
   try {
-    const [s]=await Promise.all([navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}, width:{ideal:1280}, height:{ideal:720}}, audio:false}), loadScript("vendor/jsqr.min.js")]);
+    try { await loadScript("vendor/jsqr.min.js"); } catch { msg.textContent="The scanner didn't load. Check your connection and try again."; msg.classList.add("err"); return; }
+    const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}, width:{ideal:1280}, height:{ideal:720}}, audio:false});
     stream=s; if (closed) { s.getTracks().forEach(t=>t.stop()); return; }
     video.srcObject=s; await video.play().catch(()=>{});
-  } catch { msg.textContent="Task Message can't use the camera. Allow camera access for Task Message in your phone's Settings, then try again."; msg.classList.add("err"); return; }
+  } catch { msg.textContent= PLAT==="android"? "Task Message can't use the camera. Open your phone's Settings → Apps → Task Message → Permissions → Camera → Allow, then try again." : "Task Message can't use the camera. Allow camera access for Task Message in your phone's Settings, then try again."; msg.classList.add("err"); return; }
   const cv=document.createElement("canvas"), cx=cv.getContext("2d", {willReadFrequently:true}); let last=0, bad=0;
   const tick=async t=>{
     if (closed) return; raf=requestAnimationFrame(tick);
@@ -5156,11 +5411,17 @@ const FOLDER_COLORS=["#007AFF","#34C759","#FF9500","#FF3B30","#AF52DE","#FF2D55"
 const FKINDS=[["all","All"],["image","Photos"],["video","Videos"],["file","Documents"],["audio","Voice"],["link","Links"],["text","Text"]];
 const FS_={meta:null, urls:{}, loading:null};
 const fsKey = k => S.mode==="live"? LOCAL.key(k) : "demo:"+k;
+// The Files list belongs to one account: it's only loaded once the app knows who is signed in, and a list
+// loaded for one state (sample data, another account) is never saved over the real one.
+const fsTag = () => S.mode+":"+(S.me||"");
 async function fsLoad(){
+  if (FS_.tag!==fsTag()) { FS_.meta=null; FS_.loading=null; FS_.tag=fsTag(); }
   if (FS_.meta) return FS_.meta;
   if (FS_.loading) return FS_.loading;
+  const tag=FS_.tag, key=fsKey("files:meta");
   return FS_.loading=(async()=>{
-    let m=null; try { m=await kvGet(fsKey("files:meta")); } catch {}
+    let m=null; try { m=await kvGet(key); } catch {}
+    if (FS_.tag!==tag) return {folders:[], items:[]};   // signed in / switched meanwhile: don't keep this
     if (!m && S.mode!=="live") m=fsDemo();
     FS_.meta=m||{folders:[], items:[]}; FS_.loading=null; return FS_.meta;
   })();
@@ -5173,7 +5434,7 @@ function fsDemo(){
       {id:"fi3", folder:null, kind:"text", title:"Wi-Fi at the office", text:"Network: Studio-5G\nPassword: on the fridge", at:t-1*d},
       {id:"fi4", folder:"fd2", kind:"text", title:"Paid the printer — $240", text:"Paid the printer — $240 (invoice 1182)", at:t-4*d, from:{chat:"Lea", by:"lea"}}]};
 }
-async function fsSave(){ const m=FS_.meta; if (!m) return; try { await kvSet(fsKey("files:meta"), m); } catch {} }
+async function fsSave(){ const m=FS_.meta; if (!m || FS_.tag!==fsTag()) return; try { await kvSet(fsKey("files:meta"), m); } catch {} }
 async function fsBlobPut(id, blob){ const buf=await blob.arrayBuffer(); await kvSet(fsKey("fb:"+id), buf); }
 async function fsUrl(it){
   if (FS_.urls[it.id]) return FS_.urls[it.id];
@@ -5239,7 +5500,7 @@ function pickFolder(title, done, opts={}){
 function newFolder(parent, after){
   let name="", color=FOLDER_COLORS[(FS_.meta? FS_.meta.folders.length : 0)%FOLDER_COLORS.length];
   sheet("New folder", (draw, close)=>{
-    const go=async()=>{ if (!name.trim()) return; await fsLoad(); const f={id:"fd"+now().toString(36)+uidShort().slice(0,3), name:name.trim().slice(0,60), color, parent:parent||null, at:now()}; FS_.meta.folders.push(f); await fsSave(); close(); haptic(); if (after) after(f); else render(); };
+    const go=async()=>{ if (!name.trim()) return; await fsLoad(); if (!FS_.meta) return; const f={id:"fd"+now().toString(36)+uidShort().slice(0,3), name:name.trim().slice(0,60), color, parent:parent||null, at:now()}; FS_.meta.folders.push(f); await fsSave(); close(); haptic(); if (after) after(f); else render(); };
     return [
       h("div",{class:"st-fnewpreview"}, h("span",{style:`color:${color}`}, svg(ICS.folderFill))),
       h("input",{class:"st-fnamein", id:"fname", placeholder:"Folder name", maxlength:"60", value:name, autocomplete:"off", oninput:e=>{ name=e.target.value; const b=$("#fcreate"); if (b) b.disabled=!name.trim(); }, onkeydown:e=>{ if (e.key==="Enter") go(); }}),
@@ -5307,12 +5568,14 @@ function fsAddMenu(){
     row(ICS.text, "#FF9500", "Text or link", "Write or paste anything", fsNewText))]; });
 }
 // ---- opening, sharing ----
+// Share text: the phone's own share sheet in the app (Android's in-app browser has no web sharing), the browser's on the web.
+async function shareText(t){ try { const SH=NP("Share"); if (SH) { await SH.share({text:t}); return; } if (navigator.share) { await navigator.share({text:t}); return; } await navigator.clipboard.writeText(t); toast("Copied"); } catch (e) { if (!/abort|cancel/i.test(String(e&&(e.name||e.message||e)))) toast("Couldn't share this."); } }
 async function fsShare(it){
   try {
-    if (!["image","video","audio","file"].includes(it.kind)) { const t=it.text||it.title; if (navigator.share) await navigator.share({text:t}); else { await navigator.clipboard.writeText(t); toast("Copied"); } return; }
+    if (!["image","video","audio","file"].includes(it.kind)) { await shareText(it.text||it.title); return; }
     const url=await fsUrl(it); const blob=await (await fetch(url)).blob(); const name=it.name||((it.title||"file").replace(/[\\/:*?"<>|]/g,"")+"."+((it.mime||"").split("/")[1]||"bin").replace("jpeg","jpg").replace(/;.*/,""));
     const FS=NP("Filesystem"), SH=NP("Share");
-    if (FS && SH) { const w=await FS.writeFile({path:name, data:b64Of(await blob.arrayBuffer()), directory:"CACHE"}); await SH.share({files:[w.uri]}); return; }
+    if (FS && SH) { await fsWriteChunked(FS, {path:name, directory:"CACHE"}, await blob.arrayBuffer()); const w=await FS.getUri({path:name, directory:"CACHE"}); await SH.share({files:[w.uri]}); return; }
     const f=new File([blob], name, {type:blob.type}); if (navigator.canShare && navigator.canShare({files:[f]})) { await navigator.share({files:[f]}); return; }
     const a=h("a",{href:url, download:name}); document.body.append(a); a.click(); a.remove();
   } catch (e) { if (!/abort|cancel/i.test(String(e && (e.name||e.message||e)))) toast("Couldn't share this."); }
@@ -5323,7 +5586,7 @@ async function fsOpen(it){
   sheet(it.title||fsKindName(it.kind), (draw, close)=>{
     const body=[];
     if (it.kind==="audio") { const a=h("audio",{controls:"", class:"st-faudio", preload:"metadata"}); fsUrl(it).then(u=>{ a.src=u; }).catch(()=>toast("This voice note is missing from this phone.")); body.push(a); if (it.text) body.push(h("p",{class:"st-ftxt"}, it.text)); }
-    else if (it.kind==="file") { body.push(h("div",{class:"st-ffilecard"}, h("span",{class:"st-ffileic"}, svg(ICS.doc), h("b",{}, ((it.name||"").split(".").pop()||"").slice(0,4).toUpperCase())), h("div",{}, h("b",{}, it.name||it.title), h("small",{}, [fsKindName(it.kind), it.size? fmtSize(it.size):""].filter(Boolean).join(" · ")))), h("button",{class:"primary wide", onclick:async()=>{ try { const u=await fsUrl(it); const a=h("a",{href:u, download:it.name||"file", target:"_blank", rel:"noopener"}); document.body.append(a); a.click(); a.remove(); } catch { toast("This file is missing from this phone."); } }}, "Open")); }
+    else if (it.kind==="file") { body.push(h("div",{class:"st-ffilecard"}, h("span",{class:"st-ffileic"}, svg(ICS.doc), h("b",{}, ((it.name||"").split(".").pop()||"").slice(0,4).toUpperCase())), h("div",{}, h("b",{}, it.name||it.title), h("small",{}, [fsKindName(it.kind), it.size? fmtSize(it.size):""].filter(Boolean).join(" · ")))), h("button",{class:"primary wide", onclick:async()=>{ try { const u=await fsUrl(it); if (NATIVE_APP()) { const b=await (await fetch(u)).blob(); await saveFileOut({name:it.name||"file", mime:it.mime}, b); return; } const a=h("a",{href:u, download:it.name||"file", target:"_blank", rel:"noopener"}); document.body.append(a); a.click(); a.remove(); } catch (e) { if (!/abort|cancel/i.test(String(e&&(e.name||e.message||e)))) toast("This file is missing from this phone."); } }}, "Open")); }
     else body.push(h("p",{class:"st-ftxt", html:fsEsc(it.text||"").replace(/(https?:\/\/[^\s<]+)/g,'<a href="$1" target="_blank" rel="noopener">$1</a>').replace(/\n/g,"<br>")}));
     if (it.from) body.push(h("p",{class:"note st-ffrom"}, "From "+(it.from.chat||"a chat")+(it.from.by? " · "+(it.from.by===S.me? "you" : nameOf(it.from.by).replace(/^Example:\s*/,"")) : "")+" · saved "+fmtDay(it.at).toLowerCase()));
     body.push(h("div",{class:"modalacts st-fopenacts"},
@@ -5355,7 +5618,7 @@ function folderMenu(f, src){
 function renderFiles(){
   if (S.fgrid===undefined) S.fgrid=!!ls.get("fgrid", false);
   const w=h("section",{class:"teamwrap st-fileswrap"});
-  if (!FS_.meta) { fsLoad().then(()=>{ if (S.view==="files") render(); }); w.append(h("div",{class:"empty", style:"margin-top:80px"}, h("span",{class:"spin"}))); return w; }
+  if (S.mode==="loading" || !FS_.meta || FS_.tag!==fsTag()) { if (S.mode!=="loading") fsLoad().then(()=>{ if (S.view==="files") render(); }); w.append(h("div",{class:"empty", style:"margin-top:80px"}, h("span",{class:"spin"}))); return w; }
   const m=FS_.meta, dir=S.fdir && fsFolder(S.fdir)? S.fdir : (S.fdir=null), q=(S.fq||"").trim().toLowerCase(), kind=S.fk||"all";
   const here=dir? fsFolder(dir) : null;
   const inScope = dir? fsDescendants(dir) : null;
@@ -5457,7 +5720,7 @@ function openSchedule(text, existing){
       h("div",{class:"schcustom"},
         h("input",{type:"datetime-local", class:"st-fnamein schdt", value:localInput(custom), min:localInput(Date.now()+6e4), onchange:e=>{ const v=new Date(e.target.value).getTime(); if (v) custom=v; const s=$("#schgo"); if (s) s.textContent="Schedule for "+whenText(custom); }}),
         h("button",{class:"primary wide", id:"schgo", onclick:()=>pick(custom)}, "Schedule for "+whenText(custom))),
-      h("p",{class:"note schnote"}, svg(ICF.lock), " Sent at that time even if your phone is off. End-to-end encrypted.")];
+      h("p",{class:"note schnote"}, svg(ICF.lock), " Sent at that time even if your phone is off. Encrypted.")];
   });
 }
 async function scheduleText(cid, text, when){
