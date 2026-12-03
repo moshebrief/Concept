@@ -3388,3 +3388,155 @@ html body .overlay.tour.out{opacity:0}
   .toast{animation:none!important}
   .primary,.sendbtn,.iconbtn,.card{transition:none!important}
 }
+
+/* =====================================================================
+   2027 pass, part 2 — voice notes as one slim pill
+   ===================================================================== */
+.strip.vstrip{min-width:0!important;padding:6px 10px 5px 6px!important}
+.msg .voice{display:flex;align-items:center;gap:8px;width:min(244px,62vw);height:38px;padding:0}
+.msg .vplay,.voice .vplay{position:relative;width:36px!important;height:36px!important;flex:none;border-radius:50%;display:block;padding:0;
+  background:var(--cobalt)!important;color:var(--on-accent)!important;box-shadow:0 1px 3px color-mix(in srgb,var(--cobalt) 35%,transparent);
+  transition:scale .3s cubic-bezier(.3,1.5,.5,1),background-color .15s}
+.msg.mine .vplay{background:var(--bub-out-ink)!important;color:var(--bub-out)!important;box-shadow:none}
+.vpi{position:absolute;inset:0;display:grid;place-items:center;transition:opacity .18s,transform .32s var(--spring)}
+.vpi svg.i{width:17px!important;height:17px!important;stroke:none}
+.vpi svg.i path,.vpi svg.i rect{fill:currentColor!important;stroke:none!important}
+.vpi-play svg.i{margin-left:2px}
+.vpi-pause{opacity:0;transform:scale(.35) rotate(-90deg)}
+.voice.isplay .vpi-play{opacity:0;transform:scale(.35) rotate(90deg)}
+.voice.isplay .vpi-pause{opacity:1;transform:none}
+.vplay.loading{animation:none!important}
+.vplay.loading::after{content:"";position:absolute;inset:-3px;border-radius:50%;border:2px solid transparent;border-top-color:var(--cobalt);animation:spin .8s linear infinite}
+.mine .vplay.loading::after{border-top-color:#fff}
+.msg .vmid{flex:1;min-width:0;display:block}
+.voice .vbars{position:relative;display:block!important;height:28px!important;cursor:pointer;touch-action:none;outline-offset:3px;border-radius:6px}
+.voice .vwv{position:absolute;inset:0;display:flex;align-items:center;justify-content:space-between;pointer-events:none}
+.voice .vwv i{flex:none;width:2.6px!important;min-width:0!important;max-width:none!important;border-radius:2px;background:currentColor!important;opacity:1!important;transition:none}
+.voice .vwv-bg{color:color-mix(in srgb,var(--muted) 50%,transparent)}
+.voice .vwv-fg{color:var(--cobalt);clip-path:inset(-2px calc(100% - var(--p,0) * 100%) -2px 0)}
+.mine .voice .vwv-bg{color:rgba(255,255,255,.4)}
+.mine .voice .vwv-fg{color:#fff}
+.voice .vknob{position:absolute;top:50%;left:calc(var(--p,0) * (100% - 10px));width:10px;height:10px;margin-top:-5px;border-radius:50%;background:var(--cobalt);
+  box-shadow:0 1px 3px rgba(0,0,0,.25);opacity:0;transform:scale(.4);transition:opacity .2s,transform .25s var(--spring)!important;pointer-events:none}
+.mine .voice .vknob{background:#fff}
+.voice.started .vknob{opacity:1;transform:none}
+.msg .voice .vmeta{flex:none;min-width:30px;text-align:right;font-size:12px;opacity:.72;font-variant-numeric:tabular-nums;letter-spacing:0}
+.voice .vside{width:30px!important;height:30px!important;flex:none;position:relative;display:grid;place-items:center}
+.voice .vwho .vav{width:30px!important;height:30px!important;font-size:11px}
+.voice .vmic{width:15px;height:15px;left:-4px;bottom:-2px}
+.voice .vmic svg.i{width:10px;height:10px}
+.voice .vside .vspeed{display:none;position:absolute;right:0;top:50%;margin-top:-11px;height:22px;min-width:30px;padding:0 6px;border-radius:11px;font:700 11.5px/22px var(--f-body);text-align:center;font-variant-numeric:tabular-nums;
+  background:color-mix(in srgb,var(--muted) 20%,transparent)!important;color:inherit;animation:vchip .28s var(--spring) both}
+.mine .voice .vside .vspeed{background:rgba(255,255,255,.24)!important}
+.voice.playing .vwho,.voice.started .vwho{display:none}
+.voice.playing .vside .vspeed,.voice.started .vside .vspeed{display:block}
+@keyframes vchip{from{opacity:0;transform:scale(.6)}to{opacity:1;transform:none}}
+.strip.vstrip .mt{float:none!important;top:0!important;display:flex!important;justify-content:flex-end;margin:0 2px -1px!important;font-size:10.5px!important;line-height:1.1}
+.strip.vstrip .tx.vcap{display:block;padding:4px 4px 0}
+/* task screens: no avatar slot, a little smaller */
+.tvoice .voice,.td2voice .voice{height:34px}
+.tvoice .vplay,.td2voice .vplay,.td2subs .tvoice .vplay{background:var(--cobalt)!important;color:#fff!important}
+/* the send-preview strip above the composer and the locked recorder match the bubbles */
+.vdraft{border-radius:22px!important;padding:5px 8px 5px 5px!important;gap:10px}
+.vdbars{height:24px;gap:2px}
+.vdbars i{max-width:2.6px!important;min-width:2px;border-radius:2px;opacity:.6}
+.vrec{gap:4px!important;padding:6px 6px 4px!important;border-radius:24px!important}
+.vrtop{min-height:36px!important}
+.vrtop .rectime{display:inline-flex;align-items:center;gap:8px;font:500 16px var(--f-body)!important}
+.vrtop .rectime::before{content:"";width:9px;height:9px;border-radius:50%;background:#FF3B30;box-shadow:0 0 0 3px rgba(255,59,48,.18);animation:recDot 1.1s ease-in-out infinite}
+@keyframes recDot{50%{opacity:.25}}
+.vrec.paused .vrtop .rectime::before{animation:none;opacity:.5}
+.vrwave{height:28px!important;opacity:.75!important;color:var(--cobalt)!important}
+.vrplayer{height:36px!important;border-radius:18px!important;box-shadow:none!important;background:color-mix(in srgb,var(--fill) 80%,transparent)!important}
+.vrbtn{width:40px!important;height:40px!important}
+.vrbtn.vrtrash{color:var(--muted)}
+.vrbtn.vrtrash svg.i{width:22px;height:22px}
+.vrbtn.vrsend{width:36px!important;height:36px!important;box-shadow:0 2px 8px color-mix(in srgb,var(--cobalt) 40%,transparent)}
+@media (prefers-reduced-motion:reduce){
+  .vpi,.voice .vknob,.voice .vside .vspeed{transition:none!important;animation:none!important}
+  .vrtop .rectime::before{animation:none}
+}
+
+/* =====================================================================
+   2027 pass, part 3 — a calmer, more premium chat screen and chat list
+   ===================================================================== */
+/* rhythm + type */
+.strip{font-size:15.5px;line-height:1.3;letter-spacing:-.016em;padding:6px 11px 6px 12px!important}
+.msg{margin-bottom:2px!important}
+.msg:not(.cont){margin-top:10px!important}
+.msg.cont{margin-top:0!important}
+.strip .mt{font-size:10.5px!important;opacity:.46!important;top:4px;letter-spacing:.015em}
+.mine .strip .mt{opacity:.7!important}
+.who{font-size:12px!important;margin-bottom:2px!important;opacity:.9}
+/* theirs: a soft lift instead of an outline */
+:root{--bub-shadow:0 .5px 1px rgba(16,24,40,.08),0 2px 8px -2px rgba(16,24,40,.06)}
+/* the doodle wallpaper sits further back so the bubbles read first */
+.main.chatmain.wp-tools{background-image:linear-gradient(color-mix(in srgb,var(--chatbg) 62%,transparent),color-mix(in srgb,var(--chatbg) 62%,transparent)),var(--wp-tools);background-size:auto,190px 190px}
+
+/* reply quote: light and clean */
+.strip .quote{padding:4px 9px 5px 11px!important;margin:2px -4px 5px!important;border-radius:10px!important;font-size:13.5px;line-height:1.28;background:color-mix(in srgb,var(--cobalt) 8%,transparent)!important}
+.strip .quote::before{width:3px;border-radius:3px;top:5px;bottom:5px;left:4px}
+.strip .quote{padding-left:14px!important}
+.strip .quote b{font-size:12.5px;font-weight:600;margin-bottom:0}
+.mine .strip .quote{background:rgba(255,255,255,.13)!important;color:rgba(255,255,255,.92)}
+.mine .strip .quote::before{background:rgba(255,255,255,.75)}
+.mine .strip .quote b{color:#fff}
+/* reactions: a small pill tucked onto the bubble's corner */
+.reacts{margin-top:-5px!important;padding:0 6px!important;gap:3px}
+.msg:has(.reacts) > .brow > .strip{padding-bottom:9px!important}
+.react{min-height:22px!important;padding:0 6px!important;font-size:12.5px!important;gap:3px!important;line-height:20px;border-width:2px!important;box-shadow:0 1px 4px rgba(0,0,0,.1)!important}
+.react .mono{font-size:10.5px!important}
+
+/* small chips in the stream */
+.day{font:600 11.5px var(--f-body)!important;padding:3px 10px!important;margin:14px auto 8px!important;background:color-mix(in srgb,var(--surface) 72%,transparent)!important;color:color-mix(in srgb,var(--muted) 90%,var(--ink))!important;box-shadow:0 .5px 1px rgba(0,0,0,.06)!important}
+.e2enote{font:500 11.5px var(--f-body)!important;padding:4px 10px!important;margin:6px auto 2px!important;border-radius:999px!important;gap:5px!important;
+  background:color-mix(in srgb,var(--surface) 72%,transparent)!important;color:var(--muted)!important;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);box-shadow:0 .5px 1px rgba(0,0,0,.06)}
+.e2enote svg.i{width:11px!important;height:11px!important}
+.unreaddiv{margin:12px -20px 10px!important;padding:0!important;background:none!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;align-items:center;gap:10px}
+.unreaddiv::before,.unreaddiv::after{content:"";flex:1;height:.5px;background:color-mix(in srgb,var(--cobalt) 45%,transparent)}
+.unreaddiv span{font:600 11.5px var(--f-body)!important;color:var(--cobalt)!important;background:color-mix(in srgb,var(--surface) 80%,transparent)!important;padding:3px 10px!important;box-shadow:none!important}
+.tobottom{width:36px!important;height:36px!important;color:var(--ink)!important;background:var(--g-fill,var(--surface))!important;border:.5px solid var(--g-line,transparent)!important;
+  -webkit-backdrop-filter:blur(18px) saturate(180%);backdrop-filter:blur(18px) saturate(180%);box-shadow:0 4px 14px rgba(0,0,0,.12)!important}
+.tobottom svg{width:20px!important;height:20px!important}
+
+/* phone chat header: compact frosted glass */
+@media (max-width:860px){
+  .main.chatmain > .thead{padding-top:calc(env(safe-area-inset-top,0px) + 4px)!important;padding-bottom:6px!important;min-height:0!important;gap:8px!important;
+    -webkit-backdrop-filter:blur(30px) saturate(190%)!important;backdrop-filter:blur(30px) saturate(190%)!important}
+  .main.chatmain > .thead .iconbtn{width:36px!important;height:36px!important}
+  .main.chatmain > .thead .iconbtn svg.i{width:20px!important;height:20px!important}
+  .main.chatmain > .thead .glyph,.main.chatmain > .thead .av.lg{width:34px!important;height:34px!important}
+  .main.chatmain > .thead .tinfo{gap:9px}
+  .main.chatmain > .thead .t b{font:600 15.5px/1.2 var(--f-body)!important;letter-spacing:-.02em}
+  .main.chatmain > .thead .t span{font-size:12px!important;line-height:1.25}
+  /* composer: a slimmer floating pill */
+  .main.chatmain .crow .inbox{min-height:38px!important;border-radius:19px!important;box-shadow:0 4px 16px -4px rgba(0,0,0,.12),0 0 0 .5px rgba(0,0,0,.04)!important}
+  .main.chatmain .crow .inbox textarea{min-height:38px!important;padding-top:8px!important;padding-bottom:8px!important}
+  .main.chatmain .crow .plusbtn,.main.chatmain .crow .micbtn,.main.chatmain .crow .sendbtn{width:38px!important;height:38px!important}
+  .main.chatmain .crow .inbtn{height:38px!important}
+  .main.chatmain .crow{gap:7px!important;align-items:flex-end}
+}
+.thead .t span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* send pops in as you start typing; the mic comes back when the box is empty */
+.crow.has-text .sendbtn{animation:popIn .32s var(--spring) both}
+.crow:not(.has-text):not(.editing) .micbtn:not(.pressed){animation:popIn .26s var(--spring) both}
+@keyframes popIn{from{scale:.3;opacity:0}to{scale:1;opacity:1}}
+
+/* ---- chat list ---- */
+.lineitem{padding:10px 16px!important;gap:13px!important;grid-template-columns:54px minmax(0,1fr) auto!important}
+.lineitem .glyph,.lineitem .av.lg,.lineitem .tgwrap>.glyph{width:54px!important;height:54px!important}
+.lineitem::after{left:83px!important}
+.lineitem .nm{font:600 16px/1.25 var(--f-body)!important;letter-spacing:-.022em}
+.lineitem .pv{font-size:14.5px!important;line-height:1.3;color:var(--muted)}
+.lineitem .meta{font-size:12.5px!important;gap:6px!important;align-self:start;padding-top:3px}
+.lineitem .badge{min-width:21px!important;height:21px!important;border-radius:11px!important;font:700 12px/21px var(--f-body)!important;padding:0 6px!important}
+.lineitem .badge:not(.at){min-width:12px!important;width:12px!important;height:12px!important}
+.lineitem:hover{background:color-mix(in srgb,var(--fill) 70%,transparent)!important}
+.lineitem[aria-current="true"]{background:color-mix(in srgb,var(--cobalt) 9%,transparent)!important}
+@media (hover:hover){ .lineitem{border-radius:14px!important} .list{padding-inline:6px!important} .lineitem::after{left:89px!important;right:12px!important} }
+.lines-head .h1,.h1{letter-spacing:-.02em}
+.chips button,.fchip,.lfchip{transition:background-color .2s,color .2s}
+
+@media (prefers-reduced-motion:reduce){ .crow .sendbtn,.crow .micbtn{animation:none!important} }
+/* touch screens: no sticky grey hover band on chat rows */
+@media (hover:none){ .lineitem:not([aria-current="true"]):hover{background:transparent!important} }

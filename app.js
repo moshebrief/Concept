@@ -728,36 +728,61 @@ async function togglePlay(m){
   try { await PLAYER.play(); } catch { toast("Tap play again to listen."); }
   syncPlayer();
 }
+// ---- voice notes: one slim pill — play/pause, a waveform that fills as it plays, the time, and a speed chip once started ----
+const VSTARTED=new Set(); let VRAF=0;
+function voiceFrac(el){ const me=el.dataset.mid===playing; const dur=(me && isFinite(PLAYER.duration) && PLAYER.duration) || +el.dataset.dur || 0; return {me, dur, frac: me && dur? Math.min(1, PLAYER.currentTime/dur) : 0}; }
+// smooth progress while playing (timeupdate only fires a few times a second)
+function voiceTick(){
+  cancelAnimationFrame(VRAF); if (!playing || PLAYER.paused) return;
+  document.querySelectorAll(".voice").forEach(el=>{ if (el.dataset.mid!==playing) return; const f=voiceFrac(el); el.style.setProperty("--p", f.frac.toFixed(4)); const d=el.querySelector(".vdur"); const t=fmtDur(PLAYER.currentTime); if (d && d.textContent!==t) d.textContent=t; });
+  VRAF=requestAnimationFrame(voiceTick);
+}
 function syncPlayer(loading){
   document.querySelectorAll(".voice").forEach(el=>{
-    const me = el.dataset.mid===playing; const btn=el.querySelector(".vplay");
-    btn.replaceChildren(svg(me && !PLAYER.paused ? IC.pause : IC.play)); btn.classList.toggle("loading", !!(me&&loading));
-    const dur = (me && isFinite(PLAYER.duration) && PLAYER.duration) || +el.dataset.dur || 0;
-    const frac = me && dur ? PLAYER.currentTime/dur : 0;
-    el.querySelectorAll(".vbars i").forEach((b,i,all)=>b.classList.toggle("on", i/all.length < frac));
-    const vb=el.querySelector(".vbars"); if (vb) vb.style.setProperty("--p", String(frac));
-    el.classList.toggle("playing", !!(me && (!PLAYER.paused || PLAYER.currentTime>0)));
-    el.querySelector(".vdur").textContent = fmtDur(me && PLAYER.currentTime>0 ? PLAYER.currentTime : dur);
+    const {me, dur, frac}=voiceFrac(el); const on=me && !PLAYER.paused; const btn=el.querySelector(".vplay");
+    if (btn) { btn.classList.toggle("loading", !!(me&&loading)); btn.setAttribute("aria-label", on? "Pause voice note" : "Play voice note"); }
+    el.classList.toggle("isplay", on);
+    el.style.setProperty("--p", frac.toFixed(4));
+    const started = me && (on || PLAYER.currentTime>0); if (started) VSTARTED.add(el.dataset.mid);
+    el.classList.toggle("playing", started); el.classList.toggle("started", VSTARTED.has(el.dataset.mid));
+    const d=el.querySelector(".vdur"); if (d) d.textContent = fmtDur(me && PLAYER.currentTime>0 ? PLAYER.currentTime : dur);
+    const vb=el.querySelector(".vbars"); if (vb) vb.setAttribute("aria-valuenow", String(Math.round(me? PLAYER.currentTime : 0)));
     const sp=el.querySelector(".vspeed"); if (sp) sp.textContent=(S.speed||1)+"×";
   });
+  voiceTick();
 }
-PLAYER.addEventListener("timeupdate", ()=>syncPlayer()); PLAYER.addEventListener("pause", ()=>syncPlayer());
+PLAYER.addEventListener("timeupdate", ()=>syncPlayer()); PLAYER.addEventListener("pause", ()=>syncPlayer()); PLAYER.addEventListener("play", ()=>syncPlayer());
 PLAYER.addEventListener("ended", ()=>{ playing=null; syncPlayer(); });
+// A note without a stored waveform still gets the same shape every time (seeded from its id), so it never jumps on a redraw.
+function seedWave(id, n){ let x=2166136261; for (const ch of String(id||"v")) x=Math.imul(x ^ ch.charCodeAt(0), 16777619)>>>0;
+  const r=()=>{ x^=x<<13; x>>>=0; x^=x>>>17; x^=x<<5; x>>>=0; return x/4294967296; }; let prev=.45;
+  return Array.from({length:n},()=>{ prev=Math.max(.15, Math.min(1, prev*.45 + r()*.75)); return prev; }); }
+const VBARS=30;
+const VPLAY_SVG='<path d="M8.2 5.3c0-1 1.1-1.6 1.9-1.1l9.2 6.2c.8.5.8 1.7 0 2.2l-9.2 6.2c-.8.5-1.9-.1-1.9-1.1z" fill="currentColor" stroke="none"/>';
+const VPAUSE_SVG='<rect x="5.8" y="4.8" width="4.6" height="14.4" rx="1.6" fill="currentColor" stroke="none"/><rect x="13.6" y="4.8" width="4.6" height="14.4" rx="1.6" fill="currentColor" stroke="none"/>';
 function renderVoice(m){
-  const v=m.voice; const el=h("div",{class:"voice", "data-mid":m.id, "data-dur":v.dur||0, onclick:e=>e.stopPropagation()});
-  el.append(h("button",{class:"vplay", "aria-label":"Play voice note", onclick:()=>togglePlay(m)}, svg(IC.play)));
-  // Waveform: always 30 bars so every note looks even; a dot shows where you are.
-  const src=v.peaks&&v.peaks.length? v.peaks : Array.from({length:30},(_,i)=>.25+.2*Math.abs(Math.sin(i*1.3)));
-  const N=40, pk=Array.from({length:N},(_,i)=>{ const a=Math.floor(i*src.length/N), b=Math.max(a+1, Math.floor((i+1)*src.length/N)); let mx=0; for (let j=a;j<b;j++) mx=Math.max(mx, src[j]||0); return mx; });
+  const v=m.voice, dur=v.dur||0; const el=h("div",{class:"voice", "data-mid":m.id, "data-dur":dur, style:"--p:0", onclick:e=>e.stopPropagation()});
+  el.append(h("button",{class:"vplay", "aria-label":"Play voice note", onclick:()=>togglePlay(m)}, h("span",{class:"vpi vpi-play"}, svg(VPLAY_SVG)), h("span",{class:"vpi vpi-pause"}, svg(VPAUSE_SVG))));
+  // Waveform: the note's own levels (or a steady stand-in), squeezed into the same number of thin bars for every note
+  const src=v.peaks&&v.peaks.length? v.peaks : seedWave(m.id, VBARS);
+  const pk=Array.from({length:VBARS},(_,i)=>{ const a=Math.floor(i*src.length/VBARS), b=Math.max(a+1, Math.floor((i+1)*src.length/VBARS)); let mx=0; for (let j=a;j<b;j++) mx=Math.max(mx, src[j]||0); return mx; });
   const top=Math.max(.05, ...pk);
-  const bars=h("div",{class:"vbars", onclick:e=>{ if (playing!==m.id || !isFinite(PLAYER.duration)) return; const r=e.currentTarget.getBoundingClientRect(); PLAYER.currentTime=PLAYER.duration*Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)); }});
-  pk.forEach(p=>bars.append(h("i",{style:`height:${Math.round(10+Math.pow(p/top,1.15)*90)}%`})));
-  bars.append(h("b",{class:"vknob"}));
-  el.append(h("div",{class:"vmid"}, bars, h("div",{class:"vmeta"}, h("span",{class:"vdur"}, fmtDur(v.dur)))));
-  // Right side: who recorded it (with a little mic), or the speed button while it plays — like WhatsApp.
+  const row=cls=>h("div",{class:"vwv "+cls, "aria-hidden":"true"}, pk.map(p=>h("i",{style:`height:${Math.round(16+Math.pow(p/top,1.1)*84)}%`})));
+  // tap or drag on the waveform to jump around in the note (starts it if it isn't playing yet)
+  const seekTo=(bars, x)=>{ const r=bars.getBoundingClientRect(); const f=Math.min(1,Math.max(0,(x-r.left)/r.width)); if (playing===m.id && isFinite(PLAYER.duration)) { PLAYER.currentTime=PLAYER.duration*f; el.style.setProperty("--p", f.toFixed(4)); syncPlayer(); } return f; };
+  const bars=h("div",{class:"vbars", role:"slider", tabindex:"0", "aria-label":"Voice note position", "aria-valuemin":"0", "aria-valuemax":String(Math.round(dur)), "aria-valuenow":"0",
+    onkeydown:e=>{ if (playing!==m.id || !isFinite(PLAYER.duration)) return; if (e.key==="ArrowRight") { PLAYER.currentTime=Math.min(PLAYER.duration, PLAYER.currentTime+5); e.preventDefault(); } if (e.key==="ArrowLeft") { PLAYER.currentTime=Math.max(0, PLAYER.currentTime-5); e.preventDefault(); } },
+    onpointerdown:async e=>{ if (e.button>0) return; const b=e.currentTarget; try { b.setPointerCapture(e.pointerId); } catch {} b._drag=true;
+      if (playing!==m.id) { const f=seekTo(b, e.clientX); await togglePlay(m); if (playing===m.id && isFinite(PLAYER.duration)) { PLAYER.currentTime=PLAYER.duration*f; syncPlayer(); } } else seekTo(b, e.clientX); },
+    onpointermove:e=>{ if (e.currentTarget._drag) seekTo(e.currentTarget, e.clientX); },
+    onpointerup:e=>{ e.currentTarget._drag=false; }, onpointercancel:e=>{ e.currentTarget._drag=false; }},
+    row("vwv-bg"), row("vwv-fg"), h("b",{class:"vknob"}));
+  el.append(h("div",{class:"vmid"}, bars), h("div",{class:"vmeta"}, h("span",{class:"vdur"}, fmtDur(dur))));
+  // Right side: who recorded it (with a little mic); once it has been played, the speed button takes its place — like WhatsApp.
   el.append(h("div",{class:"vside"},
     h("span",{class:"vwho"}, avatar(m.by||m.voice.by||"", "vav"), h("span",{class:"vmic"}, svg(ICF.micf||'<rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>'))),
     h("button",{class:"vspeed", "aria-label":"Playback speed", onclick:()=>{ S.speed = S.speed===1.5?2 : S.speed===2?1 : 1.5; PLAYER.playbackRate=S.speed; syncPlayer(); }}, (S.speed||1)+"×")));
+  if (VSTARTED.has(m.id)) el.classList.add("started");
   return el;
 }
 function openVoiceFallback(cb, denied){
