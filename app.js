@@ -1425,6 +1425,58 @@ function confirmDeleteStage(s){
     h("button",{class:"ghost wide", onclick:close}, "Cancel")]);
 }
 // Hold a task card: move it to another stage (phones can't drag cards between columns).
+// ---------- dragging a task card to another stage ----------
+// Phone: hold the card for a moment, it lifts under your finger, then drag it onto another stage (the column, or a
+// stage tab at the top). Hold it at the screen's left or right edge to slide to the next stage. Let go to drop it.
+// Holding without moving still opens the card's menu. Computer: just drag it with the mouse.
+const BD={on:false};
+document.addEventListener("touchmove", e=>{ if (BD.on && e.cancelable) e.preventDefault(); }, {passive:false});
+function cardDrag(el, t){
+  let tm=null, sx=0, sy=0, x=0, y=0, kind="", lifted=false, far=false, ghost=null, ox=0, oy=0, target=null, edgeT=null, edgeDir=0, live=false;
+  const board=()=>document.getElementById("board");
+  const marks=()=>document.querySelectorAll(".board .col.over, .stagetabs .stab.over");
+  const off=()=>{ removeEventListener("pointermove", move, true); removeEventListener("pointerup", up, true); removeEventListener("pointercancel", cancel, true); live=false; };
+  const reset=()=>{ clearTimeout(tm); tm=null; clearTimeout(edgeT); edgeT=null; edgeDir=0; el.classList.remove("pressing","dragging"); marks().forEach(m=>m.classList.remove("over"));
+    if (ghost) ghost.remove(); ghost=null; document.body.classList.remove("bdragging"); BD.on=false; lifted=false; target=null; off(); };
+  // which stage is under the finger: a column of the board, or one of the stage tabs at the top
+  const statusAt=(px,py)=>{ const u=document.elementFromPoint(px,py); if (!u) return null;
+    const tab=u.closest(".stagetabs .stab"); if (tab) { const i=[...tab.parentNode.children].indexOf(tab); return STATUSES[i]? {id:STATUSES[i].id, node:tab} : null; }
+    const col=u.closest(".board .col[data-status]"); return col? {id:col.dataset.status, node:col} : null; };
+  const aim=()=>{ if (!lifted) return; const st=statusAt(x,y); marks().forEach(m=>m.classList.remove("over")); target=st && st.id!==stOf(t)? st : null; if (target) target.node.classList.add("over");
+    if (ghost) ghost.classList.toggle("ontab", !!(st && st.node.classList.contains("stab"))); };   // over the small tabs: shrink so the tab stays visible
+  // held at the left or right edge: slide the board to the next stage (and keep going while it stays there)
+  const edge=()=>{ const b=board(); if (!b) return; const r=b.getBoundingClientRect(), d = x<r.left+44? -1 : x>r.right-44? 1 : 0;
+    if (d!==edgeDir) { clearTimeout(edgeT); edgeT=null; edgeDir=d; }
+    if (d && !edgeT && b.scrollWidth>b.clientWidth+4) edgeT=setTimeout(function go(){ const c=b.querySelector(".col"); b.scrollBy({left:d*((c? c.offsetWidth:300)+12), behavior:"smooth"}); haptic(); edgeT=setTimeout(go, 750); setTimeout(aim, 380); }, 420); };
+  const lift=()=>{ lifted=true; BD.on=true; haptic(); el.classList.remove("pressing");
+    const r=el.getBoundingClientRect(); ox=x-r.left; oy=y-r.top;
+    ghost=el.cloneNode(true); ghost.classList.add("dragghost"); ghost.removeAttribute("data-tid");
+    ghost.style.cssText="width:"+r.width+"px;left:0;top:0;transform-origin:"+ox+"px "+oy+"px;transform:translate("+r.left+"px,"+r.top+"px)"; document.body.append(ghost);
+    requestAnimationFrame(()=>ghost && ghost.classList.add("up"));
+    el.classList.add("dragging"); document.body.classList.add("bdragging"); aim(); };
+  function move(e){ x=e.clientX; y=e.clientY; const dist=Math.hypot(x-sx, y-sy);
+    if (!lifted) {
+      if (kind==="mouse") { if (dist>6) lift(); else return; }
+      else { if (dist>9) { clearTimeout(tm); tm=null; el.classList.remove("pressing"); off(); } return; }   // scrolling, not a hold
+    }
+    if (dist>10) far=true; e.preventDefault();
+    if (ghost) ghost.style.transform="translate("+(x-ox)+"px,"+(y-oy)+"px)"; aim(); edge(); }
+  function up(e){
+    if (!lifted) { off(); clearTimeout(tm); tm=null; el.classList.remove("pressing"); return; }
+    x=e.clientX; y=e.clientY; aim(); const to=target, wasFar=far;
+    el.dataset.lp="1"; setTimeout(()=>{ delete el.dataset.lp; }, 400);
+    if (to && ghost) { const g=ghost, n=to.node.getBoundingClientRect(); ghost=null; g.classList.add("drop");
+      g.style.transform="translate("+(n.left+n.width/2-g.offsetWidth/2)+"px,"+Math.min(n.top+40, innerHeight-80)+"px) scale(.6)"; setTimeout(()=>g.remove(), 220); }
+    reset();
+    if (to) { moveTask(t.id, to.id); haptic(); toast("Moved to "+stName(to.id)); }
+    else if (!wasFar && kind!=="mouse") cardMenu(t, el); }   // held without moving: the card's menu, as before
+  function cancel(){ reset(); }
+  el.addEventListener("pointerdown", e=>{ if (e.button>0 || live) return; kind=e.pointerType; sx=x=e.clientX; sy=y=e.clientY; far=false; lifted=false; live=true;
+    addEventListener("pointermove", move, true); addEventListener("pointerup", up, true); addEventListener("pointercancel", cancel, true);
+    if (kind!=="mouse") tm=setTimeout(()=>{ el.classList.add("pressing"); tm=setTimeout(()=>{ tm=null; lift(); }, 230); }, 120); });
+  el.addEventListener("contextmenu", e=>{ e.preventDefault(); if (kind==="mouse") cardMenu(t, el); });
+  el.addEventListener("click", e=>{ if (el.dataset.lp) { e.stopImmediatePropagation(); e.preventDefault(); delete el.dataset.lp; } }, true);
+}
 function cardMenu(t, el){
   const dot=c=>`<circle cx="12" cy="12" r="6" fill="${c}" stroke="none"/>`;
   ctxMenu(el, [
@@ -4815,8 +4867,7 @@ function renderBoard(){
     if (!list.length) cards.append(h("div",{class:"colempty"}, h("span",{}, "No tasks in "+s.name)));
     list.forEach(t=>{
       const late=isLate(t.due,t.status);
-      cards.append((el=>{ if (S.canWrite) longPress(el, ()=>cardMenu(t, el)); return el; })(h("button",{class:"card pri-"+(t.priority||"normal"), draggable:S.canWrite?"true":null, onclick:()=>openTask(t.id),
-        ondragstart:e=>{e.dataTransfer.setData("text/plain",t.id); e.currentTarget.classList.add("dragging");}, ondragend:e=>e.currentTarget.classList.remove("dragging")},
+      cards.append((el=>{ if (S.canWrite) cardDrag(el, t); return el; })(h("button",{class:"card pri-"+(t.priority||"normal"), "data-tid":t.id, onclick:()=>openTask(t.id)},
         h("div",{class:"ttl"}, t.title),
         (t.notes||"").trim()? h("div",{class:"tnote"}, t.notes.trim().slice(0,160)) : "",
         h("div",{class:"bot"},
