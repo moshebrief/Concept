@@ -3576,3 +3576,11 @@ html body .overlay.tour.out{opacity:0}
 .xflink{align-self:center;background:none;border:0;padding:10px 14px;color:var(--cobalt);font:500 15px/1.3 var(--f-body);cursor:pointer;border-radius:10px}
 .xflink:hover{background:var(--fill)}
 @media (prefers-reduced-motion:reduce){.xfart.moving .xfdot,.xfart .xfdone{animation:none}.xfbar i{transition:none}}
+
+/* ===== Task conversations button in the chat header: round icon, count as a corner badge ===== */
+.main.chatmain > .thead .subsbtn{width:40px!important;height:40px!important;padding:0!important;display:grid!important;place-items:center;position:relative;overflow:visible}
+.main.chatmain > .thead .subsbtn b{position:absolute;top:-3px;right:-3px;min-width:18px;height:18px;padding:0 5px;box-sizing:border-box;border-radius:9px;
+  display:grid;place-items:center;font:700 11px/1 var(--f-body);font-variant-numeric:tabular-nums;color:var(--ink);background:var(--surface);
+  box-shadow:0 0 0 1.5px var(--rule),0 1px 3px rgba(0,0,0,.12);pointer-events:none}
+.main.chatmain > .thead .subsbtn.new b{color:#fff!important;background:var(--cobalt);box-shadow:0 0 0 2px var(--surface)}
+.main.chatmain > .thead .subsbtn .tdot{display:none}
